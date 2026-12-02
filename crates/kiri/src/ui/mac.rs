@@ -771,6 +771,8 @@ struct AppIvars {
     engine: RefCell<Option<JoinHandle<()>>>,
     /// The containers the menu bar menu lists, by item tag.
     shown: RefCell<Vec<(String, Option<String>)>>,
+    /// The Compose actions the menu lists, by item tag: project, action.
+    compose: RefCell<Vec<(String, String)>>,
 }
 
 define_class!(
@@ -920,6 +922,15 @@ define_class!(
                 }
             }
         }
+
+        /// Start all, Stop all or Restart all of a Compose project.
+        #[unsafe(method(composeAction:))]
+        fn compose_action(&self, sender: Option<&AnyObject>) {
+            // SAFETY: the sender is the NSMenuItem the action came from.
+            let tag: isize = sender.map_or(-1, |s| unsafe { msg_send![s, tag] });
+            let Some((name, action)) = usize::try_from(tag).ok().and_then(|i| self.ivars().compose.borrow().get(i).cloned()) else { return };
+            let _ = self.ivars().tx.send(Cmd::Compose { action, name });
+        }
     }
 );
 
@@ -928,19 +939,30 @@ impl AppDelegate {
         let mtm = self.mtm();
         menu.removeAllItems();
         let state = menu_state();
-        let add = |title: &str, action: Option<objc2::runtime::Sel>, key: &str, tag: isize| {
+        // An item for this delegate; a shortcut key is only for the menu's
+        // own items, never a project's.
+        let make = |title: &str,
+                    action: Option<objc2::runtime::Sel>,
+                    key: &str,
+                    tag: isize|
+         -> Retained<NSMenuItem> {
             // SAFETY: standard menu item construction on the main thread; the
             // target is this delegate, which lives for the app's life.
             unsafe {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, &NSString::from_str(key));
                 if action.is_some() {
                     item.setTarget(Some(self));
-                } else {
-                    item.setEnabled(false);
                 }
                 item.setTag(tag);
-                menu.addItem(&item);
+                item
             }
+        };
+        let add = |title: &str, action: Option<objc2::runtime::Sel>, key: &str, tag: isize| {
+            let item = make(title, action, key, tag);
+            if action.is_none() {
+                item.setEnabled(false);
+            }
+            menu.addItem(&item);
         };
         let l = super::lang::resolve(prefs()["lang"].as_str());
         let tr = |en: &str| super::lang::tr(l, en);
@@ -948,15 +970,83 @@ impl AppDelegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let mut shown = self.ivars().shown.borrow_mut();
         shown.clear();
-        if state.running.is_empty() {
+        let mut compose = self.ivars().compose.borrow_mut();
+        compose.clear();
+        if state.running.is_empty() && state.projects.is_empty() {
             add(&tr("No containers running"), None, "", 0);
         }
-        for (i, (id, name, url)) in state.running.iter().take(12).enumerate() {
+        // A Compose project is one workspace: Start all, Stop all and
+        // Restart all act on the whole of it, and its services are listed
+        // inside, as OrbStack's are.
+        for project in state.projects.iter().take(12) {
+            let sub = NSMenu::new(mtm);
+            let title = if project.running == 0 {
+                format!("{} · {}", project.name, tr("Stopped"))
+            } else {
+                project.name.clone()
+            };
+            let mut action = |label: &str, enabled: bool, what: &str| {
+                let tag = compose.len() as isize;
+                compose.push((project.name.clone(), what.to_owned()));
+                let item = make(label, enabled.then_some(sel!(composeAction:)), "", tag);
+                if !enabled {
+                    item.setEnabled(false);
+                }
+                sub.addItem(&item);
+            };
+            action(
+                &tr("Start all"),
+                project.running < project.services.len(),
+                "start",
+            );
+            action(&tr("Stop all"), project.running > 0, "stop");
+            action(&tr("Restart all"), project.running > 0, "restart");
+            if !project.services.is_empty() {
+                sub.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            for svc in project.services.iter().take(12) {
+                let title = match &svc.url {
+                    Some(u) => format!("{}  ·  {}", svc.name, u.trim_start_matches("http://")),
+                    None if svc.running => svc.name.clone(),
+                    None => format!("{} · {}", svc.name, tr("Stopped")),
+                };
+                if svc.running {
+                    let tag = shown.len() as isize;
+                    shown.push((svc.id.clone(), svc.url.clone()));
+                    sub.addItem(&make(&title, Some(sel!(openContainer:)), "", tag));
+                } else {
+                    let item = make(&title, None, "", 0);
+                    item.setEnabled(false);
+                    sub.addItem(&item);
+                }
+            }
+            if project.services.len() > 12 {
+                sub.addItem(&make(
+                    &tr("and {n} more…").replace("{n}", &(project.services.len() - 12).to_string()),
+                    Some(sel!(openWindow:)),
+                    "",
+                    0,
+                ));
+            }
+            let parent = make(&title, None, "", 0);
+            parent.setSubmenu(Some(&sub));
+            menu.addItem(&parent);
+        }
+        if state.projects.len() > 12 {
+            add(
+                &tr("and {n} more…").replace("{n}", &(state.projects.len() - 12).to_string()),
+                Some(sel!(openWindow:)),
+                "",
+                0,
+            );
+        }
+        for (id, name, url) in state.running.iter().take(12) {
             let title = match url {
                 Some(u) => format!("{name}  ·  {}", u.trim_start_matches("http://")),
                 None => name.clone(),
             };
-            add(&title, Some(sel!(openContainer:)), "", i as isize);
+            let tag = shown.len() as isize;
+            add(&title, Some(sel!(openContainer:)), "", tag);
             shown.push((id.clone(), url.clone()));
         }
         if state.running.len() > 12 {
@@ -975,7 +1065,12 @@ impl AppDelegate {
 
 impl AppDelegate {
     fn new(mtm: MainThreadMarker, tx: Sender<Cmd>, engine: JoinHandle<()>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(AppIvars { tx, engine: RefCell::new(Some(engine)), shown: RefCell::new(Vec::new()) });
+        let this = Self::alloc(mtm).set_ivars(AppIvars {
+            tx,
+            engine: RefCell::new(Some(engine)),
+            shown: RefCell::new(Vec::new()),
+            compose: RefCell::new(Vec::new()),
+        });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }

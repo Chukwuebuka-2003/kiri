@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BringWindowToTop, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, FindWindowW, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, KillTimer, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_SHOWNORMAL, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, LR_DEFAULTCOLOR, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
     WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -91,17 +91,32 @@ else new MutationObserver((_, o) => {
 window.addEventListener("error", e => window.chrome.webview.postMessage(JSON.stringify(
   { cmd: "jserror", name: `${e.message} (line ${e.lineno}:${e.colno})` })));"#;
 
+/// A Compose project in the tray menu: its services, and how many run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MenuProject {
+    pub name: String,
+    pub running: usize,
+    /// The project's containers: id, name, running (running first).
+    pub services: Vec<(String, String, bool)>,
+}
+
 /// The tray menu: what the engine last reported, kept for the next right-click.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Menu {
     pub vm: String,
-    /// Running containers: id, name.
+    /// Running containers outside a Compose project: id, name.
     pub running: Vec<(String, String)>,
+    /// Compose projects, those with a running service first.
+    pub projects: Vec<MenuProject>,
 }
 
 impl Menu {
     const fn empty() -> Self {
-        Self { vm: String::new(), running: Vec::new() }
+        Self {
+            vm: String::new(),
+            running: Vec::new(),
+            projects: Vec::new(),
+        }
     }
 }
 
@@ -211,8 +226,17 @@ const ID_START: usize = 2;
 const ID_STOP: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_UPDATE: usize = 5;
+const ID_MORE: usize = 6;
 /// Then one per running container, from here.
 const ID_CONTAINER: usize = 100;
+const MAX_CONTAINERS: usize = 12;
+/// One submenu per Compose project: three commands each (Start all, Stop
+/// all, Restart all), then one per service and one per project's overflow.
+const ID_COMPOSE: usize = 300;
+const MAX_PROJECTS: usize = 12;
+const ID_SERVICE: usize = 1000;
+const MAX_SERVICES: usize = 12;
+const ID_MORE_SERVICE: usize = 2000;
 
 pub struct Ui {
     hwnd: HWND,
@@ -795,8 +819,77 @@ fn tray_menu(hwnd: HWND) {
         let tr = |en: &str| crate::lang::tr(l, en);
         item(MF_STRING, ID_OPEN, &tr("Open Kiri"));
         item(MF_SEPARATOR, 0, "");
-        item(MF_STRING | MF_GRAYED, 0, &tr("Kiri: {state}").replace("{state}", &if menu.vm.is_empty() { "…".to_owned() } else { tr(&menu.vm) }));
-        for (i, (_, name)) in menu.running.iter().enumerate().take(20) {
+        item(
+            MF_STRING | MF_GRAYED,
+            0,
+            &tr("Kiri: {state}").replace(
+                "{state}",
+                &if menu.vm.is_empty() {
+                    "…".to_owned()
+                } else {
+                    tr(&menu.vm)
+                },
+            ),
+        );
+        // A Compose project is one workspace: Start all, Stop all and Restart
+        // all act on the whole of it, and its services are listed inside.
+        for (i, project) in menu.projects.iter().take(MAX_PROJECTS).enumerate() {
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            let add = |flags, id: usize, text: &str| {
+                let _ = AppendMenuW(sub, flags, id, &HSTRING::from(text));
+            };
+            let start = if project.running < project.services.len() {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let stop = if project.running > 0 {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            add(start, ID_COMPOSE + i * 3, &tr("Start all"));
+            add(stop, ID_COMPOSE + i * 3 + 1, &tr("Stop all"));
+            add(stop, ID_COMPOSE + i * 3 + 2, &tr("Restart all"));
+            if !project.services.is_empty() {
+                add(MF_SEPARATOR, 0, "");
+            }
+            for (j, (_, name, running)) in project.services.iter().take(MAX_SERVICES).enumerate() {
+                if *running {
+                    add(
+                        MF_STRING,
+                        ID_SERVICE + i * MAX_SERVICES + j,
+                        &format!("    {name}"),
+                    );
+                } else {
+                    add(MF_STRING | MF_GRAYED, 0, &format!("    {name}"));
+                }
+            }
+            if project.services.len() > MAX_SERVICES {
+                add(
+                    MF_STRING,
+                    ID_MORE_SERVICE + i,
+                    &tr("and {n} more…")
+                        .replace("{n}", &(project.services.len() - MAX_SERVICES).to_string()),
+                );
+            }
+            let title = if project.running == 0 {
+                format!("{} · {}", project.name, tr("Stopped"))
+            } else {
+                project.name.clone()
+            };
+            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(title));
+        }
+        let hidden = menu.projects.len().saturating_sub(MAX_PROJECTS)
+            + menu.running.len().saturating_sub(MAX_CONTAINERS);
+        if hidden > 0 {
+            item(
+                MF_STRING,
+                ID_MORE,
+                &tr("and {n} more…").replace("{n}", &hidden.to_string()),
+            );
+        }
+        for (i, (_, name)) in menu.running.iter().take(MAX_CONTAINERS).enumerate() {
             item(MF_STRING, ID_CONTAINER + i, &format!("    {name}"));
         }
         item(MF_SEPARATOR, 0, "");
@@ -823,7 +916,24 @@ fn tray_menu(hwnd: HWND) {
                 }
                 PostQuitMessage(0);
             }
-            n if n >= ID_CONTAINER => {
+            ID_MORE => show(),
+            n if (ID_MORE_SERVICE..ID_MORE_SERVICE + MAX_PROJECTS).contains(&n) => show(),
+            n if (ID_COMPOSE..ID_COMPOSE + MAX_PROJECTS * 3).contains(&n) => {
+                let i = (n - ID_COMPOSE) / 3;
+                let action = ["start", "stop", "restart"][(n - ID_COMPOSE) % 3];
+                if let Some(p) = menu.projects.get(i) {
+                    tray_cmd(&format!("compose:{action}:{}", p.name));
+                }
+            }
+            n if (ID_SERVICE..ID_SERVICE + MAX_PROJECTS * MAX_SERVICES).contains(&n) => {
+                let i = (n - ID_SERVICE) / MAX_SERVICES;
+                let j = (n - ID_SERVICE) % MAX_SERVICES;
+                if let Some((id, _, true)) = menu.projects.get(i).and_then(|p| p.services.get(j)) {
+                    show();
+                    tray_cmd(&format!("container:{id}"));
+                }
+            }
+            n if (ID_CONTAINER..ID_CONTAINER + MAX_CONTAINERS).contains(&n) => {
                 if let Some((id, _)) = menu.running.get(n - ID_CONTAINER) {
                     show();
                     tray_cmd(&format!("container:{id}"));
@@ -1549,6 +1659,7 @@ mod tests {
                 Handle.set_menu(Menu {
                     vm: "Running".into(),
                     running: vec![("c1".into(), "web".into())],
+                    projects: Vec::new(),
                 });
             }
         }

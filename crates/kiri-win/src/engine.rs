@@ -101,8 +101,57 @@ pub struct Env {
 
 static TX: Mutex<Option<Sender<Cmd>>> = Mutex::new(None);
 static ENV: Mutex<Option<Env>> = Mutex::new(None);
-/// The tray's view of running containers: id, name.
-static RUNNING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// The tray's view of containers: loose running ones (id, name), and the
+/// Compose projects (running or stopped), so a workspace can be started.
+type TrayContainers = (Vec<(String, String)>, Vec<crate::app::MenuProject>);
+static RUNNING: Mutex<TrayContainers> = Mutex::new((Vec::new(), Vec::new()));
+
+/// Splits the containers into what the tray lists: loose running ones, and
+/// Compose projects. A project's services run first, then by name; projects
+/// with a running service first, then by name.
+fn menu_containers(containers: &[Value]) -> (Vec<(String, String)>, Vec<crate::app::MenuProject>) {
+    let mut loose = Vec::new();
+    let mut projects: std::collections::BTreeMap<String, crate::app::MenuProject> =
+        std::collections::BTreeMap::new();
+    for c in containers {
+        let label = |k: &str| c["Labels"][k].as_str().unwrap_or("");
+        let id = c["Id"].as_str().unwrap_or("").to_owned();
+        let name = c["Names"][0]
+            .as_str()
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_owned();
+        let running = c["State"] == "running";
+        let project = label("com.docker.compose.project");
+        if project.is_empty() {
+            if running {
+                loose.push((id, name));
+            }
+            continue;
+        }
+        let p = projects
+            .entry(project.to_owned())
+            .or_insert_with(|| crate::app::MenuProject {
+                name: project.to_owned(),
+                ..Default::default()
+            });
+        if running {
+            p.running += 1;
+        }
+        p.services.push((id, name, running));
+    }
+    let mut projects: Vec<crate::app::MenuProject> = projects.into_values().collect();
+    for p in &mut projects {
+        p.services
+            .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    }
+    projects.sort_by(|a, b| {
+        (b.running > 0)
+            .cmp(&(a.running > 0))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    (loose, projects)
+}
 
 pub(crate) fn send(cmd: Cmd) {
     if let Some(tx) = TX.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
@@ -204,8 +253,10 @@ fn terminate_kiri_distro() {
 /// When `zero_vm` is true (on an explicit Stop transition from `"stopping"`),
 /// also emits a zeroed `vm` panel before `"stopped"` so counters clear immediately.
 fn emit_stopped(zero_vm: bool) {
-    RUNNING.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    *STORAGE_RO_SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = (Vec::new(), Vec::new());
+    *STORAGE_RO_SHOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
     if crate::app::is_visible() {
         if zero_vm {
             emit_coalesced(
@@ -225,7 +276,11 @@ fn emit_stopped(zero_vm: bool) {
         }
         emit_coalesced("state", state("stopped", None));
     }
-    Handle.set_menu(Menu { vm: "Stopped".into(), running: Vec::new() });
+    Handle.set_menu(Menu {
+        vm: "Stopped".into(),
+        running: Vec::new(),
+        projects: Vec::new(),
+    });
 }
 
 /// Called after an external `POST /kiri/wake` (for example `kiri start` from
@@ -648,19 +703,12 @@ fn refresh() {
         return;
     }
     if !crate::app::is_visible() {
-        match client::get_quick("/containers/json") {
+        // `all=1`: a stopped Compose project stays in the tray so Start all
+        // can bring it back.
+        match client::get_quick("/containers/json?all=1") {
             Ok(containers) => {
-                *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = containers
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|c| {
-                        (
-                            c["Id"].as_str().unwrap_or("").to_owned(),
-                            c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned(),
-                        )
-                    })
-                    .collect();
+                *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) =
+                    menu_containers(containers.as_array().map_or(&[][..], Vec::as_slice));
                 vm_panel();
             }
             Err(e) => no_answer(&e),
@@ -687,13 +735,8 @@ fn refresh() {
     })();
     match lists {
         Ok(v) => {
-            *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = v["containers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|c| c["State"] == "running")
-                .map(|c| (c["Id"].as_str().unwrap_or("").to_owned(), c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned()))
-                .collect();
+            *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) =
+                menu_containers(v["containers"].as_array().map_or(&[][..], Vec::as_slice));
             emit_coalesced("lists", v.to_string());
             vm_panel();
         }
@@ -740,8 +783,22 @@ fn vm_panel() {
                     *shown = ro;
                 }
             }
-            let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            Handle.set_menu(Menu { vm: if running_vm { "Running" } else if stopped { "Stopped" } else { "Asleep" }.into(), running });
+            let (running, projects) = RUNNING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Handle.set_menu(Menu {
+                vm: if running_vm {
+                    "Running"
+                } else if stopped {
+                    "Stopped"
+                } else {
+                    "Asleep"
+                }
+                .into(),
+                running,
+                projects,
+            });
         }
         Err(e) => no_answer(&e),
     }
@@ -755,9 +812,15 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 fn no_answer(e: &io::Error) {
     match unanswered(e.kind(), SHOWN.load(Ordering::SeqCst)) {
         Some("stopped") => {
-            RUNNING.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            *STORAGE_RO_SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            Handle.set_menu(Menu { vm: "Not running".into(), running: Vec::new() });
+            *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = (Vec::new(), Vec::new());
+            *STORAGE_RO_SHOWN
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            Handle.set_menu(Menu {
+                vm: "Not running".into(),
+                running: Vec::new(),
+                projects: Vec::new(),
+            });
             if crate::app::is_visible() {
                 emit_coalesced("state", state("stopped", None));
             }
@@ -2680,6 +2743,29 @@ pub fn on_tray(cmd: &str) {
         c => {
             if let Some(id) = c.strip_prefix("container:") {
                 emit(json!({"type": "detail", "id": id}).to_string());
+            } else if let Some((action, name)) =
+                c.strip_prefix("compose:").and_then(|r| r.split_once(':'))
+            {
+                let action = action.to_owned();
+                let name = name.to_owned();
+                std::thread::spawn(move || {
+                    match compose::tray_action(compose_cli, &name, &action) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            crate::serve::log(&format!(
+                                "compose action {action} on {name} failed: {e}"
+                            ));
+                            emit(notice(
+                                "error",
+                                &trf(
+                                    "Couldn't change {name}: {error}",
+                                    &[("name", &name), ("error", &e)],
+                                ),
+                            ));
+                        }
+                    }
+                    send(Cmd::Refresh);
+                });
             }
         }
     }
@@ -2717,6 +2803,54 @@ mod page_cmd_tests {
         let c: super::PageCmd = serde_json::from_str(r#"{"cmd":"sharelock","id":"9","value":"next-pass"}"#).unwrap();
         assert_eq!((c.cmd.as_str(), c.id.as_str(), c.value.as_str()), ("sharelock", "9", Some("next-pass")));
         assert!(serde_json::from_str::<super::PageCmd>(r#"{"cmd":"sharelock","id":9,"value":"next-pass"}"#).is_err(), "Windows PageCmd requires string id");
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::menu_containers;
+
+    /// The tray groups a Compose project's containers into one workspace and
+    /// keeps a stopped one listed, so Start all can bring it back.
+    #[test]
+    fn compose_projects_group_and_stopped_ones_stay_for_start_all() {
+        let c = |id: &str, name: &str, state: &str, labels: serde_json::Value| serde_json::json!({"Id": id, "Names": [format!("/{name}")], "State": state, "Labels": labels});
+        let containers = vec![
+            c("loose", "scratch", "running", serde_json::json!({})),
+            c(
+                "s1",
+                "shop-web-1",
+                "running",
+                serde_json::json!({"com.docker.compose.project": "shop"}),
+            ),
+            c(
+                "s2",
+                "shop-db-1",
+                "exited",
+                serde_json::json!({"com.docker.compose.project": "shop"}),
+            ),
+            c(
+                "z1",
+                "zoo-web-1",
+                "exited",
+                serde_json::json!({"com.docker.compose.project": "zoo"}),
+            ),
+        ];
+        let (loose, projects) = menu_containers(&containers);
+        assert_eq!(loose, vec![("loose".to_owned(), "scratch".to_owned())]);
+        assert_eq!(
+            projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["shop", "zoo"],
+            "running first, then stopped"
+        );
+        assert_eq!(projects[0].running, 1);
+        assert_eq!(
+            projects[0].services,
+            vec![
+                ("s1".to_owned(), "shop-web-1".to_owned(), true),
+                ("s2".to_owned(), "shop-db-1".to_owned(), false)
+            ]
+        );
     }
 }
 

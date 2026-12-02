@@ -91,6 +91,8 @@ enum Cmd {
     Run(String, Vec<String>),
     /// `start`, `stop`, `restart`, `pause`, `unpause` or `remove`.
     Container { action: String, id: String },
+    /// Start all, Stop all or Restart all of a Compose project, from the tray.
+    Compose { action: String, name: String },
     RemoveVolume(String),
     RemoveNetwork(String),
     /// Settings → About: the engine's details.
@@ -114,6 +116,7 @@ impl Cmd {
             Cmd::RemoveImage(name, _) => ("rmi", name.clone()),
             Cmd::Run(name, _) => ("run", name.clone()),
             Cmd::Container { action, id } => (action.as_str(), id.chars().take(12).collect()),
+            Cmd::Compose { action, name } => (action.as_str(), name.clone()),
             Cmd::RemoveVolume(name) => ("rmvol", name.clone()),
             Cmd::RemoveNetwork(id) => ("rmnet", id.chars().take(12).collect()),
             Cmd::Ports { id, .. } => ("ports", id.chars().take(12).collect()),
@@ -158,18 +161,104 @@ fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
     })
 }
 
+/// A Compose project's container in the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuService {
+    id: String,
+    name: String,
+    /// Its local address, when it runs and has a web port.
+    url: Option<String>,
+    running: bool,
+}
+
+/// A Compose project in the menu: its services, and how many of them run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuProject {
+    name: String,
+    running: usize,
+    /// The project's containers: running first, then by name.
+    services: Vec<MenuService>,
+}
+
+/// What `menu_groups` lists: loose running containers (id, name, address),
+/// and Compose projects.
+type MenuGroups = (Vec<(String, String, Option<String>)>, Vec<MenuProject>);
 
 /// What the menu bar menu shows, as of the engine thread's last refresh.
 struct MenuState {
     vm: &'static str,
-    /// Running containers: id, name, local address when it has a web port.
+    /// Running containers outside a Compose project: id, name, local address
+    /// when it has a web port.
     running: Vec<(String, String, Option<String>)>,
+    /// Compose projects, those with a running service first, then by name.
+    projects: Vec<MenuProject>,
 }
 
-static MENU: std::sync::Mutex<MenuState> = std::sync::Mutex::new(MenuState { vm: "Not running", running: Vec::new() });
+static MENU: std::sync::Mutex<MenuState> = std::sync::Mutex::new(MenuState {
+    vm: "Not running",
+    running: Vec::new(),
+    projects: Vec::new(),
+});
 
 fn menu_state() -> std::sync::MutexGuard<'static, MenuState> {
     MENU.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Splits the containers into what the menu lists: loose running ones, and
+/// Compose projects (running or stopped, so a stopped workspace can be
+/// started from the menu). A project's services run first, then by name;
+/// projects with a running service first, then by name.
+fn menu_groups(
+    containers: &[serde_json::Value],
+    url: &dyn Fn(&serde_json::Value) -> Option<String>,
+) -> MenuGroups {
+    let mut loose = Vec::new();
+    let mut projects: std::collections::BTreeMap<String, MenuProject> =
+        std::collections::BTreeMap::new();
+    for c in containers {
+        let label = |k: &str| c["Labels"][k].as_str().unwrap_or("");
+        let id = c["Id"].as_str().unwrap_or("").to_owned();
+        let name = c["Names"][0]
+            .as_str()
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_owned();
+        let running = c["State"] == "running";
+        let project = label("com.docker.compose.project");
+        if project.is_empty() {
+            if running {
+                loose.push((id, name, url(c)));
+            }
+            continue;
+        }
+        let p = projects
+            .entry(project.to_owned())
+            .or_insert_with(|| MenuProject {
+                name: project.to_owned(),
+                running: 0,
+                services: Vec::new(),
+            });
+        if running {
+            p.running += 1;
+        }
+        p.services.push(MenuService {
+            id,
+            name,
+            url: if running { url(c) } else { None },
+            running,
+        });
+    }
+    let mut projects: Vec<MenuProject> = projects.into_values().collect();
+    for p in &mut projects {
+        p.services
+            .sort_by(|a, b| b.running.cmp(&a.running).then_with(|| a.name.cmp(&b.name)));
+    }
+    projects.sort_by(|a, b| {
+        (b.running > 0)
+            .cmp(&(a.running > 0))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    (loose, projects)
 }
 
 /// A container's local address, as the page builds it: its chosen
@@ -384,6 +473,31 @@ fn engine(rx: Receiver<Cmd>, tx: Sender<Cmd>) {
                         emit(serde_json::json!({"type": "startfailed", "id": id, "error": e.to_string()}).to_string());
                     }
                     act(&action, result);
+                });
+            }
+            Ok(Cmd::Compose { action, name }) => {
+                let tx = tx.clone();
+                spawn_op(move || {
+                    match compose::tray_action(compose_cli, &name, &action) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            diag::warn!(
+                                "compose action failed",
+                                action = action.as_str(),
+                                project = name.as_str(),
+                                error = e.as_str()
+                            );
+                            emit(notice(
+                                "error",
+                                &trf(
+                                    "Couldn't change {name}: {error}",
+                                    &[("name", &name), ("error", &e)],
+                                ),
+                            ));
+                        }
+                    }
+                    // The project's containers changed: the menu's list follows.
+                    let _ = tx.send(Cmd::Refresh);
                 });
             }
             Ok(Cmd::RemoveVolume(name)) => spawn_op(move || act("rmvol", expect_ok(client::request("DELETE", &format!("/volumes/{}", path_escape(&name)), None)))),
@@ -2126,25 +2240,25 @@ fn refresh(connected: &mut bool) {
     match lists {
         Ok(v) => {
             let rports = client::get_background("/kiri/domains").ok();
-            menu_state().running = v["containers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|c| c["State"] == "running")
-                .map(|c| {
-                    (
-                        c["Id"].as_str().unwrap_or("").to_owned(),
-                        c["Names"][0].as_str().unwrap_or("").trim_start_matches('/').to_owned(),
-                        local_url(c, rports.as_ref()),
-                    )
-                })
-                .collect();
+            let (running, projects) = menu_groups(
+                v["containers"].as_array().map_or(&[][..], Vec::as_slice),
+                &|c| local_url(c, rports.as_ref()),
+            );
+            {
+                let mut menu = menu_state();
+                menu.running = running;
+                menu.projects = projects;
+            }
             emit(v.to_string());
             vm_panel(connected);
         }
         Err(_) => {
             *connected = false;
-            *menu_state() = MenuState { vm: "Not running", running: Vec::new() };
+            *menu_state() = MenuState {
+                vm: "Not running",
+                running: Vec::new(),
+                projects: Vec::new(),
+            };
             emit(state("stopped", None));
         }
     }
@@ -2580,6 +2694,70 @@ mod tests {
             Some(format!("http://{long_host}.kiri.localhost").as_str()),
         );
         assert_eq!(local_url_with(&long_c, "kiri.localhost", true, Some(&rp(80, true, false, 443, true, true))), None);
+    }
+
+    /// The tray lists Compose projects as workspaces (running ones first),
+    /// keeps containers outside a project at the top level, and shows a
+    /// project's stopped services too, so Start all can bring them back.
+    #[test]
+    fn the_menu_groups_compose_projects_and_keeps_loose_containers() {
+        use super::menu_groups;
+        let c = |id: &str, name: &str, state: &str, labels: serde_json::Value| serde_json::json!({"Id": id, "Names": [format!("/{name}")], "State": state, "Labels": labels});
+        let containers = vec![
+            c("loose1", "scratch", "running", serde_json::json!({})),
+            c(
+                "s1",
+                "shop-web-1",
+                "running",
+                serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": "web"}),
+            ),
+            c(
+                "s2",
+                "shop-db-1",
+                "exited",
+                serde_json::json!({"com.docker.compose.project": "shop", "com.docker.compose.service": "db"}),
+            ),
+            c(
+                "a1",
+                "api-web-1",
+                "running",
+                serde_json::json!({"com.docker.compose.project": "api", "com.docker.compose.service": "web"}),
+            ),
+            c(
+                "z1",
+                "zoo-web-1",
+                "exited",
+                serde_json::json!({"com.docker.compose.project": "zoo", "com.docker.compose.service": "web"}),
+            ),
+            c("dead", "gone", "exited", serde_json::json!({})),
+        ];
+        let (loose, projects) = menu_groups(&containers, &|_| None);
+        assert_eq!(
+            loose,
+            vec![("loose1".to_owned(), "scratch".to_owned(), None)],
+            "a stopped loose container is not listed"
+        );
+        let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["api", "shop", "zoo"],
+            "running projects first, then stopped, each by name"
+        );
+        let shop = &projects[1];
+        assert_eq!(shop.running, 1);
+        assert_eq!(
+            shop.services
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["shop-web-1", "shop-db-1"],
+            "running services first"
+        );
+        assert!(shop.services[0].running && !shop.services[1].running);
+        assert_eq!(
+            shop.services[1].url, None,
+            "a stopped service has no address"
+        );
     }
 
     /// Stop on a stopped container, or Start on a running one (a second

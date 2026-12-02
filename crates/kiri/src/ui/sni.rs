@@ -75,6 +75,17 @@ const ID_SEP_BOT: i32 = 9;
 const ID_QUIT: i32 = 10;
 const ID_CONTAINER: i32 = 100;
 const MAX_CONTAINERS: usize = 12;
+/// One submenu per Compose project, from here (its children carry the
+/// container and action ids below).
+const ID_PROJECT: i32 = 1000;
+const MAX_PROJECTS: usize = 12;
+const MAX_SERVICES: usize = 12;
+/// One per project action (Start all, Stop all, Restart all), from here.
+const ID_COMPOSE: i32 = 2000;
+/// Informational rows inside a project (separators, stopped services), and
+/// one per project whose services the menu leaves out.
+const ID_SERVICE: i32 = 3000;
+const ID_MORE_SERVICE: i32 = 4000;
 
 #[cfg(target_os = "linux")]
 const INTROSPECTION_XML: &str = r#"
@@ -284,13 +295,23 @@ fn register_on(
     )?;
 
     let shown: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let compose: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let menu_shown = Arc::clone(&shown);
+    let menu_compose = Arc::clone(&compose);
     let menu_activate = Arc::clone(&activate);
     let menu = conn.register_object(
         MENU_PATH,
         &menu_info,
         move |_conn, _sender, _path, _iface, method, params, invocation| {
-            handle_menu_method(method, &params, invocation, &tx, &menu_shown, &*menu_activate);
+            handle_menu_method(
+                method,
+                &params,
+                invocation,
+                &tx,
+                &menu_shown,
+                &menu_compose,
+                &*menu_activate,
+            );
         },
         |_conn, _sender, _path, _iface, prop| menu_property(prop),
         |_conn, _sender, _path, _iface, _prop, _val| false,
@@ -444,6 +465,8 @@ fn menu_property(name: &str) -> glib::Variant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MenuEntry {
     Item { id: i32, label: String, enabled: bool },
+    /// A Compose project: its actions and services are its children.
+    Submenu { id: i32, label: String, children: Vec<MenuEntry> },
     Separator { id: i32 },
 }
 
@@ -451,7 +474,7 @@ enum MenuEntry {
 impl MenuEntry {
     fn id(&self) -> i32 {
         match self {
-            MenuEntry::Item { id, .. } | MenuEntry::Separator { id } => *id,
+            MenuEntry::Item { id, .. } | MenuEntry::Submenu { id, .. } | MenuEntry::Separator { id } => *id,
         }
     }
 }
@@ -460,50 +483,129 @@ impl MenuEntry {
 enum MenuAction {
     OpenWindow,
     OpenContainer(String),
+    Compose { name: String, action: String },
     Start,
     Stop,
     Quit,
 }
 
-fn menu_entries(state: &MenuState, lang: &str) -> (Vec<MenuEntry>, Vec<String>) {
+/// The menu as `menu_entries` builds it: its items, and the containers and
+/// Compose actions its ids point at.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MenuLayout {
+    entries: Vec<MenuEntry>,
+    shown: Vec<String>,
+    compose: Vec<(String, String)>,
+}
+
+fn menu_entries(state: &MenuState, lang: &str) -> MenuLayout {
     let tr = |en: &str| super::lang::tr(lang, en);
     let trf = |en: &str, vars: &[(&str, &dyn std::fmt::Display)]| super::lang::fill(tr(en), vars);
-    let mut items = vec![
+    let mut layout = MenuLayout::default();
+    layout.entries.extend([
         MenuEntry::Item {
             id: ID_STATE,
             label: trf("Kiri: {state}", &[("state", &tr(state.vm))]),
             enabled: false,
         },
         MenuEntry::Separator { id: ID_SEP_TOP },
-    ];
-    let mut shown = Vec::new();
-    if state.running.is_empty() {
-        items.push(MenuEntry::Item {
+    ]);
+    let mut next_id = ID_SERVICE;
+    if state.running.is_empty() && state.projects.is_empty() {
+        layout.entries.push(MenuEntry::Item {
             id: ID_EMPTY,
             label: tr("No containers running"),
             enabled: false,
         });
     }
-    for (i, (id, name, url)) in state.running.iter().take(MAX_CONTAINERS).enumerate() {
+    // A Compose project is one workspace: Start all, Stop all and Restart all
+    // act on the whole of it, and its services are listed inside, as
+    // OrbStack's are.
+    for (i, project) in state.projects.iter().take(MAX_PROJECTS).enumerate() {
+        let mut children = Vec::new();
+        let mut action = |label: String, enabled: bool, what: &str| {
+            let id = ID_COMPOSE + layout.compose.len() as i32;
+            layout.compose.push((project.name.clone(), what.to_owned()));
+            children.push(MenuEntry::Item { id, label, enabled });
+        };
+        action(
+            tr("Start all"),
+            project.running < project.services.len(),
+            "start",
+        );
+        action(tr("Stop all"), project.running > 0, "stop");
+        action(tr("Restart all"), project.running > 0, "restart");
+        if !project.services.is_empty() {
+            next_id += 1;
+            children.push(MenuEntry::Separator { id: next_id });
+        }
+        for svc in project.services.iter().take(MAX_SERVICES) {
+            let title = match &svc.url {
+                Some(u) => format!("{}  ·  {}", svc.name, u.trim_start_matches("http://")),
+                None if svc.running => svc.name.clone(),
+                None => format!("{} · {}", svc.name, tr("Stopped")),
+            };
+            if svc.running {
+                let id = ID_CONTAINER + layout.shown.len() as i32;
+                layout.shown.push(svc.id.clone());
+                children.push(MenuEntry::Item {
+                    id,
+                    label: title,
+                    enabled: true,
+                });
+            } else {
+                next_id += 1;
+                children.push(MenuEntry::Item {
+                    id: next_id,
+                    label: title,
+                    enabled: false,
+                });
+            }
+        }
+        if project.services.len() > MAX_SERVICES {
+            children.push(MenuEntry::Item {
+                id: ID_MORE_SERVICE + i as i32,
+                label: trf(
+                    "and {n} more…",
+                    &[("n", &(project.services.len() - MAX_SERVICES).to_string())],
+                ),
+                enabled: true,
+            });
+        }
+        let label = if project.running == 0 {
+            format!("{} · {}", project.name, tr("Stopped"))
+        } else {
+            project.name.clone()
+        };
+        layout.entries.push(MenuEntry::Submenu {
+            id: ID_PROJECT + i as i32,
+            label,
+            children,
+        });
+    }
+    for (id, name, url) in state.running.iter().take(MAX_CONTAINERS) {
         let title = match url {
             Some(u) => format!("{name}  ·  {}", u.trim_start_matches("http://")),
             None => name.clone(),
         };
-        items.push(MenuEntry::Item {
-            id: ID_CONTAINER + i as i32,
+        layout.entries.push(MenuEntry::Item {
+            id: ID_CONTAINER + layout.shown.len() as i32,
             label: title,
             enabled: true,
         });
-        shown.push(id.clone());
+        layout.shown.push(id.clone());
     }
-    if state.running.len() > MAX_CONTAINERS {
-        items.push(MenuEntry::Item {
+    // One item for everything the menu leaves out: the window lists it all.
+    let hidden = state.projects.len().saturating_sub(MAX_PROJECTS)
+        + state.running.len().saturating_sub(MAX_CONTAINERS);
+    if hidden > 0 {
+        layout.entries.push(MenuEntry::Item {
             id: ID_MORE,
-            label: trf("and {n} more…", &[("n", &(state.running.len() - MAX_CONTAINERS).to_string())]),
+            label: trf("and {n} more…", &[("n", &hidden.to_string())]),
             enabled: true,
         });
     }
-    items.extend([
+    layout.entries.extend([
         MenuEntry::Separator { id: ID_SEP_MID },
         MenuEntry::Item { id: ID_OPEN, label: tr("Open Kiri"), enabled: true },
         MenuEntry::Item { id: ID_START, label: tr("Start"), enabled: true },
@@ -511,16 +613,24 @@ fn menu_entries(state: &MenuState, lang: &str) -> (Vec<MenuEntry>, Vec<String>) 
         MenuEntry::Separator { id: ID_SEP_BOT },
         MenuEntry::Item { id: ID_QUIT, label: tr("Quit Kiri"), enabled: true },
     ]);
-    (items, shown)
+    layout
 }
 
-fn action_for_id(id: i32, shown: &[String]) -> Option<MenuAction> {
+fn action_for_id(id: i32, shown: &[String], compose: &[(String, String)]) -> Option<MenuAction> {
     match id {
         ID_OPEN | ID_MORE => Some(MenuAction::OpenWindow),
         ID_START => Some(MenuAction::Start),
         ID_STOP => Some(MenuAction::Stop),
         ID_QUIT => Some(MenuAction::Quit),
-        n if n >= ID_CONTAINER => {
+        n if n >= ID_MORE_SERVICE => Some(MenuAction::OpenWindow),
+        n if (ID_COMPOSE..ID_SERVICE).contains(&n) => {
+            let (name, action) = compose.get(usize::try_from(n - ID_COMPOSE).ok()?)?;
+            Some(MenuAction::Compose {
+                name: name.clone(),
+                action: action.clone(),
+            })
+        }
+        n if (ID_CONTAINER..ID_PROJECT).contains(&n) => {
             let idx = usize::try_from(n - ID_CONTAINER).ok()?;
             shown.get(idx).cloned().map(MenuAction::OpenContainer)
         }
@@ -547,6 +657,12 @@ fn entry_props(entry: &MenuEntry) -> glib::Variant {
             ("enabled", enabled.to_variant()),
             ("visible", true.to_variant()),
         ]),
+        MenuEntry::Submenu { label, .. } => vardict(&[
+            ("label", label.to_variant()),
+            ("enabled", true.to_variant()),
+            ("visible", true.to_variant()),
+            ("children-display", "submenu".to_variant()),
+        ]),
         MenuEntry::Separator { .. } => vardict(&[
             ("type", "separator".to_variant()),
             ("visible", true.to_variant()),
@@ -556,8 +672,15 @@ fn entry_props(entry: &MenuEntry) -> glib::Variant {
 
 #[cfg(target_os = "linux")]
 fn entry_node(entry: &MenuEntry) -> glib::Variant {
-    let empty_children = glib::Variant::array_from_iter::<glib::Variant>(std::iter::empty());
-    glib::Variant::tuple_from_iter([entry.id().to_variant(), entry_props(entry), empty_children])
+    let children = match entry {
+        MenuEntry::Submenu { children, .. } => glib::Variant::array_from_iter::<glib::Variant>(
+            children
+                .iter()
+                .map(|c| glib::Variant::from_variant(&entry_node(c))),
+        ),
+        _ => glib::Variant::array_from_iter::<glib::Variant>(std::iter::empty()),
+    };
+    glib::Variant::tuple_from_iter([entry.id().to_variant(), entry_props(entry), children])
 }
 
 #[cfg(target_os = "linux")]
@@ -594,21 +717,28 @@ fn handle_menu_method(
     invocation: gio::DBusMethodInvocation,
     tx: &Sender<Cmd>,
     shown: &Mutex<Vec<String>>,
+    compose: &Mutex<Vec<(String, String)>>,
     on_open: &dyn Fn(),
 ) {
     let current_entries = || {
         let state = menu_state();
         let lang = super::lang::resolve(prefs()["lang"].as_str());
-        let (entries, ids) = menu_entries(&state, lang);
-        *shown.lock().unwrap_or_else(|e| e.into_inner()) = ids;
-        entries
+        let layout = menu_entries(&state, lang);
+        *shown.lock().unwrap_or_else(|e| e.into_inner()) = layout.shown;
+        *compose.lock().unwrap_or_else(|e| e.into_inner()) = layout.compose;
+        layout.entries
     };
     let trigger = |id: i32| {
         let mut ids = shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if ids.is_empty() {
-            ids = menu_state().running.iter().take(MAX_CONTAINERS).map(|(c, _, _)| c.clone()).collect();
+        let mut acts = compose.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if ids.is_empty() && acts.is_empty() {
+            let state = menu_state();
+            let lang = super::lang::resolve(prefs()["lang"].as_str());
+            let layout = menu_entries(&state, lang);
+            ids = layout.shown;
+            acts = layout.compose;
         }
-        match action_for_id(id, &ids) {
+        match action_for_id(id, &ids, &acts) {
             Some(MenuAction::OpenWindow) => on_open(),
             Some(MenuAction::OpenContainer(cid)) => {
                 on_open();
@@ -616,6 +746,9 @@ fn handle_menu_method(
                 json_str(&mut ev, &cid);
                 ev.push('}');
                 emit(ev);
+            }
+            Some(MenuAction::Compose { name, action }) => {
+                let _ = tx.send(Cmd::Compose { action, name });
             }
             Some(MenuAction::Start) => {
                 let _ = tx.send(Cmd::Start);
@@ -664,8 +797,13 @@ fn handle_menu_method(
             let name = params.try_child_get::<String>(1).ok().flatten().unwrap_or_default();
             let entries = current_entries();
             let val = match (entries.iter().find(|e| e.id() == id), name.as_str()) {
-                (Some(MenuEntry::Item { label, .. }), "label") => label.to_variant(),
+                (
+                    Some(MenuEntry::Item { label, .. } | MenuEntry::Submenu { label, .. }),
+                    "label",
+                ) => label.to_variant(),
                 (Some(MenuEntry::Item { enabled, .. }), "enabled") => enabled.to_variant(),
+                (Some(MenuEntry::Submenu { .. }), "enabled") => true.to_variant(),
+                (Some(MenuEntry::Submenu { .. }), "children-display") => "submenu".to_variant(),
                 (Some(MenuEntry::Separator { .. }), "type") => "separator".to_variant(),
                 (_, "visible") => true.to_variant(),
                 _ => "".to_variant(),
@@ -780,11 +918,15 @@ mod tests {
 
     #[test]
     fn dbusmenu_layout_caps_running_containers_at_twelve_and_maps_actions() {
-        let empty_state = MenuState { vm: "Stopped", running: Vec::new() };
-        let (entries, shown) = menu_entries(&empty_state, "en");
-        assert!(shown.is_empty());
+        let empty_state = MenuState {
+            vm: "Stopped",
+            running: Vec::new(),
+            projects: Vec::new(),
+        };
+        let layout = menu_entries(&empty_state, "en");
+        assert!(layout.shown.is_empty());
         assert_eq!(
-            entries,
+            layout.entries,
             vec![
                 MenuEntry::Item { id: ID_STATE, label: "Kiri: Stopped".into(), enabled: false },
                 MenuEntry::Separator { id: ID_SEP_TOP },
@@ -804,17 +946,21 @@ mod tests {
                 (format!("cid-{i}"), format!("app-{i}"), url)
             })
             .collect();
-        let busy_state = MenuState { vm: "Running", running };
-        let (entries, shown) = menu_entries(&busy_state, "en");
-        assert_eq!(shown.len(), 12);
-        assert_eq!(shown[0], "cid-0");
-        assert_eq!(shown[11], "cid-11");
-        assert!(entries.contains(&MenuEntry::Item {
+        let busy_state = MenuState {
+            vm: "Running",
+            running,
+            projects: Vec::new(),
+        };
+        let layout = menu_entries(&busy_state, "en");
+        assert_eq!(layout.shown.len(), 12);
+        assert_eq!(layout.shown[0], "cid-0");
+        assert_eq!(layout.shown[11], "cid-11");
+        assert!(layout.entries.contains(&MenuEntry::Item {
             id: ID_CONTAINER,
             label: "app-0  ·  web.kiri.localhost".into(),
             enabled: true,
         }));
-        assert!(entries.contains(&MenuEntry::Item {
+        assert!(layout.entries.contains(&MenuEntry::Item {
             id: ID_MORE,
             label: "and 2 more…".into(),
             enabled: true,
@@ -823,24 +969,189 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             // Verify GVariant signature and structure of GetLayout reply.
-            let layout = layout_variant(7, ID_ROOT, -1, &entries);
-            assert_eq!(layout.type_().as_str(), "(u(ia{sv}av))");
-            assert_eq!(layout.child_get::<u32>(0), 7);
-            let root = layout.child_value(1);
+            let v = layout_variant(7, ID_ROOT, -1, &layout.entries);
+            assert_eq!(v.type_().as_str(), "(u(ia{sv}av))");
+            assert_eq!(v.child_get::<u32>(0), 7);
+            let root = v.child_value(1);
             assert_eq!(root.child_get::<i32>(0), ID_ROOT);
-            assert_eq!(root.child_value(2).n_children(), entries.len());
+            assert_eq!(root.child_value(2).n_children(), layout.entries.len());
         }
 
         // Action lookup for menu item IDs.
-        assert_eq!(action_for_id(ID_OPEN, &shown), Some(MenuAction::OpenWindow));
-        assert_eq!(action_for_id(ID_MORE, &shown), Some(MenuAction::OpenWindow));
-        assert_eq!(action_for_id(ID_START, &shown), Some(MenuAction::Start));
-        assert_eq!(action_for_id(ID_STOP, &shown), Some(MenuAction::Stop));
-        assert_eq!(action_for_id(ID_QUIT, &shown), Some(MenuAction::Quit));
-        assert_eq!(action_for_id(ID_CONTAINER, &shown), Some(MenuAction::OpenContainer("cid-0".into())));
-        assert_eq!(action_for_id(ID_CONTAINER + 11, &shown), Some(MenuAction::OpenContainer("cid-11".into())));
-        assert_eq!(action_for_id(ID_CONTAINER + 12, &shown), None);
-        assert_eq!(action_for_id(ID_STATE, &shown), None);
+        assert_eq!(
+            action_for_id(ID_OPEN, &layout.shown, &layout.compose),
+            Some(MenuAction::OpenWindow)
+        );
+        assert_eq!(
+            action_for_id(ID_MORE, &layout.shown, &layout.compose),
+            Some(MenuAction::OpenWindow)
+        );
+        assert_eq!(
+            action_for_id(ID_START, &layout.shown, &layout.compose),
+            Some(MenuAction::Start)
+        );
+        assert_eq!(
+            action_for_id(ID_STOP, &layout.shown, &layout.compose),
+            Some(MenuAction::Stop)
+        );
+        assert_eq!(
+            action_for_id(ID_QUIT, &layout.shown, &layout.compose),
+            Some(MenuAction::Quit)
+        );
+        assert_eq!(
+            action_for_id(ID_CONTAINER, &layout.shown, &layout.compose),
+            Some(MenuAction::OpenContainer("cid-0".into()))
+        );
+        assert_eq!(
+            action_for_id(ID_CONTAINER + 11, &layout.shown, &layout.compose),
+            Some(MenuAction::OpenContainer("cid-11".into()))
+        );
+        assert_eq!(
+            action_for_id(ID_CONTAINER + 12, &layout.shown, &layout.compose),
+            None
+        );
+        assert_eq!(
+            action_for_id(ID_STATE, &layout.shown, &layout.compose),
+            None
+        );
+    }
+
+    /// A Compose project is a submenu: Start all, Stop all, Restart all, then
+    /// its services. A running service opens its address; a stopped one is a
+    /// disabled row.
+    #[test]
+    fn a_compose_project_is_a_submenu_with_its_actions_and_services() {
+        use super::super::{MenuProject, MenuService};
+        let state = MenuState {
+            vm: "Running",
+            running: vec![("loose".into(), "scratch".into(), None)],
+            projects: vec![MenuProject {
+                name: "shop".into(),
+                running: 1,
+                services: vec![
+                    MenuService {
+                        id: "s1".into(),
+                        name: "shop-web-1".into(),
+                        url: Some("http://web.shop.kiri.localhost".into()),
+                        running: true,
+                    },
+                    MenuService {
+                        id: "s2".into(),
+                        name: "shop-db-1".into(),
+                        url: None,
+                        running: false,
+                    },
+                ],
+            }],
+        };
+        let layout = menu_entries(&state, "en");
+        let children = layout
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                MenuEntry::Submenu {
+                    label, children, ..
+                } if label == "shop" => Some(children.clone()),
+                _ => None,
+            })
+            .expect("the project's submenu");
+        assert_eq!(
+            children.iter().take(3).cloned().collect::<Vec<_>>(),
+            vec![
+                MenuEntry::Item {
+                    id: ID_COMPOSE,
+                    label: "Start all".into(),
+                    enabled: true
+                },
+                MenuEntry::Item {
+                    id: ID_COMPOSE + 1,
+                    label: "Stop all".into(),
+                    enabled: true
+                },
+                MenuEntry::Item {
+                    id: ID_COMPOSE + 2,
+                    label: "Restart all".into(),
+                    enabled: true
+                },
+            ]
+        );
+        assert!(children.contains(&MenuEntry::Item {
+            id: ID_CONTAINER,
+            label: "shop-web-1  ·  web.shop.kiri.localhost".into(),
+            enabled: true
+        }));
+        assert!(children.contains(&MenuEntry::Item {
+            id: ID_SERVICE + 2,
+            label: "shop-db-1 · Stopped".into(),
+            enabled: false
+        }));
+        assert_eq!(layout.shown, ["s1", "loose"]);
+        assert_eq!(
+            layout.compose,
+            [
+                ("shop".into(), "start".into()),
+                ("shop".into(), "stop".into()),
+                ("shop".into(), "restart".into())
+            ]
+        );
+        assert_eq!(
+            action_for_id(ID_COMPOSE + 2, &layout.shown, &layout.compose),
+            Some(MenuAction::Compose {
+                name: "shop".into(),
+                action: "restart".into()
+            })
+        );
+
+        // A project with nothing running says so, and only Start all is on.
+        let stopped = MenuState {
+            vm: "Running",
+            running: Vec::new(),
+            projects: vec![MenuProject {
+                name: "zoo".into(),
+                running: 0,
+                services: vec![MenuService {
+                    id: "z1".into(),
+                    name: "zoo-web-1".into(),
+                    url: None,
+                    running: false,
+                }],
+            }],
+        };
+        let layout = menu_entries(&stopped, "en");
+        let children = layout
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                MenuEntry::Submenu {
+                    label, children, ..
+                } if label == "zoo · Stopped" => Some(children.clone()),
+                _ => None,
+            })
+            .expect("the stopped project's submenu");
+        assert_eq!(
+            children[0],
+            MenuEntry::Item {
+                id: ID_COMPOSE,
+                label: "Start all".into(),
+                enabled: true
+            }
+        );
+        assert_eq!(
+            children[1],
+            MenuEntry::Item {
+                id: ID_COMPOSE + 1,
+                label: "Stop all".into(),
+                enabled: false
+            }
+        );
+        assert_eq!(
+            children[2],
+            MenuEntry::Item {
+                id: ID_COMPOSE + 2,
+                label: "Restart all".into(),
+                enabled: false
+            }
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1091,7 +1402,12 @@ mod tests {
         // 3. GetLayout(0, -1, []) over real GDBus returns the live menu tree.
         *menu_state() = MenuState {
             vm: "Running",
-            running: vec![("abc123def".into(), "nginx".into(), Some("http://nginx.kiri.localhost".into()))],
+            running: vec![(
+                "abc123def".into(),
+                "nginx".into(),
+                Some("http://nginx.kiri.localhost".into()),
+            )],
+            projects: Vec::new(),
         };
         let layout_reply = call_async(
             &watcher_conn,
