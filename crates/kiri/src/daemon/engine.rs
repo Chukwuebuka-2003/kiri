@@ -34,6 +34,17 @@ const MEMORY_DEADBAND: u64 = 64 << 20;
 /// Hold working-set peak this long after any grow, pressure event, or new peak
 /// before decaying it gently.
 const SHRINK_COOLDOWN: Duration = Duration::from_secs(60);
+/// Ignore mild PSI stalls for this long after a shrink step: inflating the
+/// balloon reclaims page cache, and that reclaim can stall a task itself, so a
+/// stall right after a shrink is not evidence the guest needs the memory back.
+/// A critical shortage (see [`PRESSURE_CRITICAL_AVAIL`]) or a full stall
+/// (`mem_stall > 0`) still grows at once: `Event::Pressure` exists to beat the
+/// 1 s stats loop to the OOM killer.
+const SHRINK_SETTLE: Duration = Duration::from_secs(10);
+/// `MemAvailable` under which a PSI stall grows the balloon even inside
+/// `SHRINK_SETTLE` (or half the headroom, when that is larger): the guest is
+/// close enough to the OOM killer that no heuristic may make it wait.
+const PRESSURE_CRITICAL_AVAIL: u64 = 256 << 20;
 const WS_PEAK_DECAY_INTERVAL: Duration = Duration::from_secs(5);
 const WS_PEAK_DECAY_STEP: u64 = 64 << 20;
 const BALLOON_LOG_STEP: u64 = 1 << 30;
@@ -175,6 +186,25 @@ fn emit_balloon_log(ev: BalloonLogEvent) {
 /// Proportional `MemAvailable` headroom `H(C) = (C / 4).clamp(512 MiB, 2 GiB)`.
 fn memory_headroom(ceiling: u64) -> u64 {
     (ceiling / 4).clamp(MEMORY_HEADROOM_MIN, MEMORY_HEADROOM_MAX)
+}
+
+/// Whether a PSI stall at `avail` bytes of `MemAvailable`, with `mem_stall` the
+/// guest's PSI `full avg10`, means a real shortage while the balloon shrank
+/// `settling` (`SHRINK_SETTLE`) ago.
+///
+/// Under the headroom the balloon keeps, the guest is short. Inside the settle
+/// window a stall is usually the shrink's own page-cache reclaim, so only a
+/// stall that is clearly not mild counts: `MemAvailable` under
+/// [`PRESSURE_CRITICAL_AVAIL`] (or half the headroom, whichever is larger), or
+/// any full stall, which is the guest's own tasks waiting rather than the
+/// balloon's reclaim.
+fn pressure_is_shortage(ceiling: u64, avail: u64, mem_stall: u64, settling: bool) -> bool {
+    let headroom = memory_headroom(ceiling);
+    if avail >= headroom {
+        return false;
+    }
+    let critical = PRESSURE_CRITICAL_AVAIL.max(headroom / 2);
+    !settling || avail < critical || mem_stall > 0
 }
 
 /// Active vs idle memory floor `F(C)`, honoring optional `memory_min` (clamped
@@ -2953,9 +2983,16 @@ pub struct Engine {
     /// Optional minimum memory floor in bytes (`vm.json`'s `memory_min_mib`,
     /// clamped to `0..=ceiling`).
     memory_min: std::sync::atomic::AtomicU64,
-    /// Monotonic count of guest `Event::Pressure` notifications so the balloon
-    /// loop refreshes its shrink cooldown even when `target == ceiling`.
+    /// Monotonic count of guest `Event::Pressure` notifications that showed a
+    /// real shortage (MemAvailable under the headroom, and not a mild stall
+    /// inside the shrink's settle window) so the balloon loop refreshes its
+    /// shrink cooldown even when `target == ceiling`.
     pressure_events: std::sync::atomic::AtomicU64,
+    /// When the balloon last shrank (`None` before the first shrink, and again
+    /// once the VM sleeps or goes away): a stall within `SHRINK_SETTLE` of it
+    /// is the shrink's own reclaim, not a shortage. Monotonic, so an NTP step
+    /// cannot move it.
+    last_shrink: Mutex<Option<std::time::Instant>>,
     memory_target: Mutex<u64>,
     memory_status: Mutex<BalloonStatusTracker>,
     /// What the guest last used, in bytes (0 while asleep): the balloon's
@@ -3217,6 +3254,7 @@ impl Engine {
             balloon_enabled: std::sync::atomic::AtomicBool::new(balloon_enabled()),
             memory_min: std::sync::atomic::AtomicU64::new(memory_min_bytes(ceiling)),
             pressure_events: std::sync::atomic::AtomicU64::new(0),
+            last_shrink: Mutex::new(None),
             memory_target: Mutex::new(ceiling),
             memory_status: Mutex::new(BalloonStatusTracker::asleep()),
             memory_used: std::sync::atomic::AtomicU64::new(0),
@@ -4255,6 +4293,7 @@ impl Engine {
         self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
         self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
         self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
+        *self.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
         vm.shutdown();
         // Let the guest flush its disk and power off before the VM is dropped.
@@ -5237,8 +5276,19 @@ impl Engine {
                 if link.is_agent() {
                     self.mem_available_kib.store(mem_available_kib, std::sync::atomic::Ordering::Relaxed);
                     self.memory_stall.store(mem_stall, std::sync::atomic::Ordering::Relaxed);
-                    self.pressure_events.fetch_add(1, std::sync::atomic::Ordering::Release);
-                    self.grow_memory();
+                    // The PSI trigger (`some 50ms/500ms`) also fires while a
+                    // container's own limit or the balloon's shrink reclaims page
+                    // cache, with plenty of memory free. Growing then pins the
+                    // target at the ceiling and restarts the cooldown every
+                    // 30-60 s, so the balloon never settles (#1319). Only a stall
+                    // with MemAvailable under the headroom the balloon keeps, and
+                    // that is not the balloon's own reclaim, means the guest is
+                    // short.
+                    let avail = mem_available_kib.saturating_mul(1024);
+                    if pressure_is_shortage(self.ceiling(), avail, mem_stall, self.settling_after_shrink()) {
+                        self.pressure_events.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        self.grow_memory();
+                    }
                 }
             }
             Event::Lost => {
@@ -5356,6 +5406,7 @@ impl Engine {
                     self.memory_used.store(0, std::sync::atomic::Ordering::Relaxed);
                     self.mem_available_kib.store(0, std::sync::atomic::Ordering::Relaxed);
                     self.memory_stall.store(0, std::sync::atomic::Ordering::Relaxed);
+                    *self.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     *self.memory_status.lock().unwrap_or_else(|e| e.into_inner()) = BalloonStatusTracker::asleep();
                     super::ports::set_shared_nat_active(None);
                 }
@@ -5451,7 +5502,7 @@ impl Engine {
         let avail = stats.mem_available_kib.saturating_mul(1024);
         let live_balloon = stats.mem_balloon_kib.map(|k| k.saturating_mul(1024));
         let committed = stats.mem_committed_kib.map(|k| k.saturating_mul(1024));
-        let (used, log_event) = {
+        let (used, shrunk, log_event) = {
             let mut target = self.memory_target.lock().unwrap_or_else(|e| e.into_inner());
             let prev_target = *target;
             let used = estimate_used(stats, ceiling, prev_target, if cfg!(target_os = "macos") { 0 } else { self_rss() });
@@ -5483,13 +5534,15 @@ impl Engine {
                     status.reason = None;
                     None
                 };
-                (used, log_event)
+                (used, false, log_event)
             } else {
                 let policy = BalloonPolicy { ceiling, active_containers, memory_min: self.memory_min() };
                 let (next, reason) = balloon_state.next_target_with_reason(stats, used, policy, prev_target, pressure, now);
+                let mut shrunk = false;
                 if let Some(next) = next {
                     *target = next;
                     set_target(next);
+                    shrunk = next < prev_target;
                 }
                 let final_target = *target;
                 let balloon_bytes = live_balloon.unwrap_or_else(|| ceiling.saturating_sub(final_target));
@@ -5507,10 +5560,13 @@ impl Engine {
                     },
                     now,
                 );
-                (used, log_event)
+                (used, shrunk, log_event)
             }
         };
         let _ = used;
+        if shrunk {
+            *self.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        }
         if let Some(ev) = log_event {
             emit_balloon_log(ev);
         }
@@ -5550,6 +5606,15 @@ impl Engine {
                 });
             }
         });
+    }
+
+    /// Whether the balloon shrank so recently that a PSI stall is more likely
+    /// the shrink's own reclaim than a shortage (`SHRINK_SETTLE`).
+    fn settling_after_shrink(&self) -> bool {
+        self.last_shrink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < SHRINK_SETTLE)
     }
 
     fn grow_memory(&self) {
@@ -10769,9 +10834,9 @@ mod memory_target_tests {
     use super::{
         balloon_enabled_for, boot_without_vm, swap_mib_for, MAX_SWAP_MIB, estimate_used, memory_floor, memory_headroom,
         memory_min_bytes_for, next_memory_target, should_log_balloon, BalloonLogSnapshot, BalloonPolicy, BalloonReason,
-        BalloonState, MemorySample, BALLOON_LOG_INTERVAL, BALLOON_LOG_STEP, MEMORY_DEADBAND, MEMORY_FLOOR_ACTIVE_MIN,
-        MEMORY_FLOOR_IDLE, MEMORY_GROW, MEMORY_HEADROOM_MAX, MEMORY_HEADROOM_MIN, MEMORY_SHRINK_STEP, SHRINK_COOLDOWN,
-        WS_PEAK_DECAY_INTERVAL, WS_PEAK_DECAY_STEP,
+        BalloonState, Event, LinkId, MemorySample, BALLOON_LOG_INTERVAL, BALLOON_LOG_STEP, MEMORY_DEADBAND, MEMORY_FLOOR_ACTIVE_MIN,
+        MEMORY_FLOOR_IDLE, MEMORY_GROW, MEMORY_HEADROOM_MAX, MEMORY_HEADROOM_MIN, MEMORY_SHRINK_STEP, PRESSURE_CRITICAL_AVAIL,
+        SHRINK_COOLDOWN, WS_PEAK_DECAY_INTERVAL, WS_PEAK_DECAY_STEP,
     };
 
     const MIB: u64 = 1 << 20;
@@ -11418,6 +11483,102 @@ mod memory_target_tests {
         assert_eq!(CEILING - ceil_target, WS_PEAK_DECAY_STEP);
     }
 
+    /// Regression for #1319: a PSI stall only grows the balloon and restarts
+    /// the cooldown when MemAvailable is under the headroom, and a stall
+    /// inside `SHRINK_SETTLE` of a shrink step only counts when it is not mild
+    /// (under the critical floor, half the headroom, or a full stall). The
+    /// trigger also fires while a container's own limit or the shrink's own
+    /// reclaim stalls a task, and growing then pins the target at the ceiling
+    /// every 30-60 s.
+    #[test]
+    fn pressure_grows_only_when_mem_available_is_under_headroom_and_not_right_after_shrink() {
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!("kiri-balloon-pressure-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = boot_without_vm(&dir);
+        let ceiling = 8 * GIB;
+        engine.ceiling.store(ceiling, Ordering::Relaxed);
+        *engine.memory_target.lock().unwrap_or_else(|e| e.into_inner()) = ceiling / 2;
+        let target = || *engine.memory_target.lock().unwrap_or_else(|e| e.into_inner());
+        let grows = || engine.pressure_events.load(Ordering::Acquire);
+        let headroom = memory_headroom(ceiling);
+        // Under the headroom, but well clear of the critical floor, so only
+        // the settle window can hold it back.
+        let mild = headroom - (256 * MIB);
+        assert!(mild > PRESSURE_CRITICAL_AVAIL.max(headroom / 2));
+
+        // Plenty available (the reported stack: ~4 GiB free on a 12 GiB
+        // ceiling): no grow, no pressure tick.
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: (headroom + GIB) >> 10, mem_stall: 0 });
+        assert_eq!(grows(), 0);
+        assert_eq!(target(), ceiling / 2);
+
+        // Not settling: a shortage under the headroom grows at once.
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: mild >> 10, mem_stall: 0 });
+        assert_eq!(grows(), 1);
+
+        // Right after a shrink step a mild stall is the shrink's own reclaim.
+        *engine.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: mild >> 10, mem_stall: 0 });
+        assert_eq!(grows(), 1);
+        if cfg!(target_os = "macos") {
+            assert_eq!(target(), ceiling / 2 + MEMORY_GROW);
+        }
+
+        // A critical shortage grows even inside the settle window: with 128 KiB
+        // left the OOM killer is a heartbeat away, and `Event::Pressure` exists
+        // to beat the 1 s stats loop to it.
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: 128, mem_stall: 0 });
+        assert_eq!(grows(), 2);
+
+        // So does any full stall: the guest's own tasks are waiting, which the
+        // balloon's shrink does not do.
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: mild >> 10, mem_stall: 2500 });
+        assert_eq!(grows(), 3);
+
+        // Once the settle window has passed, a mild stall counts again.
+        *engine.last_shrink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        engine.on_event(LinkId::AGENT, Event::Pressure { mem_available_kib: mild >> 10, mem_stall: 0 });
+        assert_eq!(grows(), 4);
+        if cfg!(target_os = "macos") {
+            assert_eq!(target(), (ceiling / 2 + 4 * MEMORY_GROW).min(ceiling));
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The settle-window exemption itself, without an `Engine`: under the
+    /// headroom, a mild stall waits out `SHRINK_SETTLE`, a stall under the
+    /// critical floor grows now, and so does any full stall.
+    #[test]
+    fn pressure_is_shortage_exempts_critical_shortages_from_the_shrink_settle() {
+        let ceiling = 8 * GIB;
+        let headroom = memory_headroom(ceiling);
+        // `PRESSURE_CRITICAL_AVAIL` on a small ceiling, half the headroom on a
+        // large one.
+        assert_eq!(PRESSURE_CRITICAL_AVAIL.max(headroom / 2), headroom / 2);
+        assert_eq!(PRESSURE_CRITICAL_AVAIL.max(memory_headroom(1 * GIB) / 2), PRESSURE_CRITICAL_AVAIL);
+
+        // Plenty available is never a shortage, settling or not.
+        assert!(!super::pressure_is_shortage(ceiling, headroom, 0, false));
+        assert!(!super::pressure_is_shortage(ceiling, headroom + GIB, 0, false));
+
+        // Under the headroom and not settling: short.
+        assert!(super::pressure_is_shortage(ceiling, headroom - 1, 0, false));
+        // Under the headroom but mild, settling: the shrink's own reclaim.
+        assert!(!super::pressure_is_shortage(ceiling, headroom / 2 + 1, 0, true));
+        // Below the critical floor, settling: short anyway.
+        assert!(super::pressure_is_shortage(ceiling, headroom / 2 - 1, 0, true));
+        // Exactly at a small ceiling's 256 MiB floor is still mild; a byte
+        // under it is not.
+        assert!(!super::pressure_is_shortage(1 * GIB, PRESSURE_CRITICAL_AVAIL, 0, true));
+        assert!(super::pressure_is_shortage(1 * GIB, PRESSURE_CRITICAL_AVAIL - 1, 0, true));
+        // A full stall, settling or not: short.
+        assert!(super::pressure_is_shortage(ceiling, headroom / 2 + 1, 1, true));
+    }
+
     /// Idle VMs (0 active containers) use the 256 MiB idle floor instead of
     /// the active container floor `(C / 4).max(1 GiB).min(C)`, and optional
     /// `memory_min_mib` in `vm.json` is honored and clamped to `0..=ceiling`.
@@ -11764,6 +11925,10 @@ mod memory_target_tests {
         let mut applied = Vec::new();
         engine.record_balloon_stats(&mut state, &st, 15, false, true, t0, |n| applied.push(n));
         assert_eq!(applied, vec![ceiling - MEMORY_SHRINK_STEP]);
+        assert!(
+            engine.last_shrink.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            "a shrink step arms the settle window"
+        );
         let status = engine.memory_status();
         assert_eq!(status.reason, Some(BalloonReason::Reclaim));
         assert_eq!(status.balloon_bytes, Some(0));

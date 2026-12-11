@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1319 macOS: grow the balloon only on a PSI stall that shows a real shortage (unreleased)
+- Fixes: #1319 (on a 12 GiB macOS VM running a ~35-container Compose stack, PSI stall events every 30-60 s with 3.5-4.3 GiB MemAvailable each grew `KiriMemoryTarget` by `MEMORY_GROW`, jumped it back to the ceiling, and restarted `SHRINK_COOLDOWN`, so the working-set peak never decayed and the balloon never held more than 576 MiB; `Event::Pressure` in `crates/kiri/src/daemon/engine.rs` now grows only when the event's MemAvailable is under the balloon's headroom and the stall is not the balloon's own reclaim, since the `some 50ms/500ms` PSI trigger also fires on a container limit's reclaim or the shrink's own page-cache reclaim. Inside `SHRINK_SETTLE` (10 s) of a shrink step only a stall under `PRESSURE_CRITICAL_AVAIL` (256 MiB, or half the headroom when that is larger) or a full stall (`mem_stall > 0`) grows, so a guest near the OOM killer still gets memory before the 1 s stats loop next runs; `record_balloon_stats` records each shrink step in `last_shrink` as a monotonic `Instant`, which `settling_after_shrink` reads without a wall clock, and the VM's sleep and loss paths clear it)
+- Caused: none known
+- Caused by: #1148
+- Check: `crates/kiri/src/daemon/engine.rs::pressure_grows_only_when_mem_available_is_under_headroom_and_not_right_after_shrink`, `crates/kiri/src/daemon/engine.rs::pressure_is_shortage_exempts_critical_shortages_from_the_shrink_settle`
+
 ### #1344 UI: capture Tab and Shift+Tab in the container Terminal prompt (unreleased)
 - Fixes: #1344 (pressing `Tab` or `Shift+Tab` inside the container detail Terminal tab's `#term-in` prompt moved focus out of the prompt to the search bar and other window controls because the keydown listener only intercepted `ArrowUp` and `ArrowDown`. Captures unmodified `Tab` / `Shift+Tab` with `preventDefault()` while letting `Escape` blur the prompt for keyboard navigation)
 - Caused: none known
@@ -350,7 +356,7 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ### #1083 Mac VM: deflate `KiriMemoryTarget` to live usage plus headroom after startup spikes (unreleased)
 - Fixes: #1083 (on macOS VMs running multi-service Compose stacks, `KiriMemoryTarget` stayed pinned at the memory ceiling indefinitely because unfaulted virtual `Committed_AS` added up to 4 GiB on top of `U_live + H(C)` and `ws_peak` grew above `ceiling - H(C)` during startup bursts)
-- Caused: none known
+- Caused: #1319 (PSI stall events with 3.5-4.3 GiB MemAvailable still grew the target by `MEMORY_GROW` and restarted `SHRINK_COOLDOWN` on every event, so `ws_peak` never decayed on a large idle stack; found from @Bigsy's `balloon target` logs)
 - Caused by: #918
 - Check: `crates/kiri/src/daemon/engine.rs::compose_stack_12gib_deflates_to_used_plus_headroom_and_regrows_on_spike`, `crates/kiri/src/daemon/engine.rs::sparse_committed_as_is_clamped_and_does_not_pin_ram`
 
