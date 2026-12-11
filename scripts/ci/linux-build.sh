@@ -1,5 +1,5 @@
 #!/bin/sh
-# Kiri's eight Linux packages from this checkout, on any Debian or Ubuntu
+# Kiri's ten Linux packages from this checkout, on any Debian or Ubuntu
 # with Rust, python3-venv, rpm and dpkg-deb: the release build's Ubuntu, WSL's
 # Ubuntu on a Windows PC, or the container linux-packages.sh starts on a Mac.
 # - the static engine for x86-64 and arm64 (scripts/windows-engine.sh, zig
@@ -11,8 +11,9 @@
 #   packages bundle the same build engine as the Mac and Windows ones
 # - the window (kiri --features window, against this machine's glibc, GTK
 #   and WebKitGTK) for this machine's own architecture, when
-#   libwebkit2gtk-4.1-dev is installed; it goes in the full kiri package
-# - kiri and kiri-lite as .deb and .rpm for each (packaging/linux/build.sh)
+#   libwebkit2gtk-4.1-dev is installed; packaged separately as kiri-ui
+# - kiri and kiri-lite as .deb and .rpm for each arch, plus kiri-ui for the
+#   host arch (packaging/linux/build.sh)
 #
 #   scripts/ci/linux-build.sh
 #

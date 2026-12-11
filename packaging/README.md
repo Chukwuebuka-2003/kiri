@@ -5,9 +5,10 @@ directory (and `installer/windows`) does.
 
 | Platform | Package | Built by | Contents |
 | --- | --- | --- | --- |
-| Linux (Debian, Ubuntu) | `kiri_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine + docker CLI, Compose, buildx; the window on x86-64 |
+| Linux (Debian, Ubuntu) | `kiri_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | headless engine + docker CLI, Compose, buildx |
 | Linux (Debian, Ubuntu) | `kiri-lite_<v>_amd64.deb`, `_arm64.deb` | `packaging/linux/build.sh` | engine only |
-| Linux (Fedora, RHEL, openSUSE) | `kiri-<v>-1.x86_64.rpm`, `.aarch64.rpm`, `kiri-lite-…rpm` | `packaging/linux/build.sh` | same two flavours |
+| Linux (Debian, Ubuntu) | `kiri-ui_<v>_amd64.deb` | `packaging/linux/build.sh` | optional desktop window (`kiri ui`, x86-64) |
+| Linux (Fedora, RHEL, openSUSE) | `kiri-<v>-1.x86_64.rpm`, `.aarch64.rpm`, `kiri-lite-…rpm`, `kiri-ui-…rpm` | `packaging/linux/build.sh` | same three packages |
 | Windows | `Kiri-<v>-x86_64.msi` | `cargo xtask msi` | engine for WSL2, `kiri-win.exe`, docker CLI, Compose, buildx |
 | Windows on Arm | `Kiri-<v>-arm64.msi` | `cargo xtask msi --arch arm64` | the same, arm64 throughout (docker CLI built from source) |
 | macOS | `Kiri.app` in `Kiri-<v>-arm64.dmg` (`-x86_64` for Intel), `Kiri-<v>-<arch>.tar.gz`, Kiri Lite | `cargo xtask release` | app + CLI tools (DMG for cask, `.tar.gz` for Homebrew formula); Lite downloads the tools |
@@ -27,11 +28,11 @@ packaging/linux/fetch-forge.sh target/linux-x86_64-musl   # kiri-forge, verified
 packaging/linux/build.sh target/linux-x86_64-musl target/packages x86_64 target/linux-cli
 ```
 
-A release builds all eight packages (both flavours, .deb and .rpm, x86-64
-and arm64) with `scripts/ci/linux-build.sh` on Ubuntu, zig cross-compiling
-the arm64 engine; then installs the x86-64 .debs under systemd and runs
-containers through them (`packaging/linux/test-host.sh`), and the .rpms the
-same way on Fedora. Each file goes up with `SHA256SUMS-linux`.
+A release builds all ten packages (kiri and kiri-lite for x86-64 and arm64,
+plus kiri-ui for x86-64) with `scripts/ci/linux-build.sh` on Ubuntu, zig
+cross-compiling the arm64 engine; then installs the x86-64 .debs under
+systemd and runs containers through them (`packaging/linux/test-host.sh`), and
+the .rpms the same way on Fedora. Each file goes up with `SHA256SUMS-linux`.
 
 A `v*` tag builds Mac, Windows and Linux; each build puts its files on
 download.runkiri.com with its feeds staged, and the release moves every
@@ -67,15 +68,16 @@ distro). What the packages do:
   `%filetriggerpostun`) checks again whenever another package changes those
   folders, so Docker's plugins installed or removed after Kiri still win. Its `docker` talks to Kiri's socket unless
   `DOCKER_HOST`, `DOCKER_CONTEXT` or a context of your own says otherwise.
-- The x86-64 full package also has the window: `/usr/lib/kiri/kiri-window`
-  (kiri built with `--features window`, linking GTK 3 and WebKitGTK 4.1, so
-  the package depends on the window binary's glibc floor and recommends GTK 3
-  and WebKitGTK 4.1), its launcher in the app menu and the icons. `kiri ui`
-  starts it, or says which GTK and WebKitGTK packages to install when those
-  shared libraries are absent; where the window isn't packaged (kiri-lite, and
-  the arm64 packages, which zig cross-compiles), `kiri ui` says so. `linux-build.sh`
-  builds the window for its own machine's architecture when
-  `libwebkit2gtk-4.1-dev` is there.
+- The `kiri` and `kiri-lite` packages are headless by default, built from static
+  musl and Go binaries with no GTK, WebKitGTK, or `libc6` dependencies. The
+  optional desktop window ships separately as `kiri-ui` (x86-64):
+  `/usr/lib/kiri/kiri-window` (built with `--features window`, linking GTK 3 and
+  WebKitGTK 4.1, depending on `kiri` or `kiri-lite`, the window's glibc floor,
+  GTK 3, and WebKitGTK 4.1), its app menu launcher, and icons. `kiri ui`
+  launches it when installed, explains which GTK/WebKitGTK shared libraries are
+  missing if uninstalled manually, or tells users how to install `kiri-ui` when
+  absent. `linux-build.sh` builds the window for its own machine's architecture
+  when `libwebkit2gtk-4.1-dev` is present.
 - Upgrading the package restarts a running engine on the new version, as
   the Mac and Windows apps do after an update: running containers stop, and
   those with a restart policy start again.

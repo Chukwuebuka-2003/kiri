@@ -1,0 +1,16 @@
+#!/bin/sh
+# kiri-ui .deb: before the files go. Closes any running window without
+# stopping kiri.service or its containers.
+set -e
+stop_window() {
+  for sig in TERM KILL; do
+    pkill -"$sig" -f '^/usr/lib/kiri/kiri-window( |$)' 2>/dev/null || true
+    [ "$sig" = KILL ] || sleep 1
+  done
+}
+case "$1" in
+  remove|deconfigure)
+    stop_window
+    ;;
+esac
+exit 0

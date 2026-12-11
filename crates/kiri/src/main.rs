@@ -715,6 +715,14 @@ fn missing_shared_libs(trace: &str) -> Vec<String> {
 }
 
 #[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
+fn missing_window_binary_message() -> &'static str {
+    "Kiri's desktop window is not installed. Install the optional kiri-ui package \
+     (sudo apt install kiri-ui or sudo dnf install kiri-ui, or re-run install.sh \
+     with KIRI_UI=1; currently available for x86-64, or build packaging/arch/PKGBUILD on Arch), \
+     or use Kiri from the terminal"
+}
+
+#[cfg(any(all(target_os = "linux", not(feature = "window")), test))]
 fn missing_window_libs_message(missing: &[String]) -> String {
     format!(
         "Kiri's window needs GTK 3 and WebKitGTK 4.1 (missing: {}). \
@@ -744,10 +752,7 @@ fn star_prompt(on: bool) -> std::io::Result<()> {
 fn window(args: &[String]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     if !std::path::Path::new(WINDOW).exists() {
-        return Err(std::io::Error::other(
-            "this Kiri has no window. It comes with the kiri package for x86-64 (Debian, Ubuntu, Fedora); \
-             kiri-lite and the ARM packages are the engine and CLI only",
-        ));
+        return Err(std::io::Error::other(missing_window_binary_message()));
     }
     if let Ok(out) = std::process::Command::new(WINDOW)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
@@ -1214,5 +1219,14 @@ mod tests {
         ] {
             assert!(super::missing_shared_libs(junk).is_empty(), "unexpected match for {junk:?}");
         }
+    }
+
+    #[test]
+    fn missing_window_binary_guides_kiri_ui_install() {
+        let msg = super::missing_window_binary_message();
+        assert!(msg.contains("kiri-ui"), "{msg}");
+        assert!(msg.contains("apt install kiri-ui"), "{msg}");
+        assert!(msg.contains("dnf install kiri-ui"), "{msg}");
+        assert!(msg.contains("KIRI_UI=1"), "{msg}");
     }
 }

@@ -82,6 +82,8 @@ host_test() { # name full(0|1)
     check "/var/run/docker.sock ($(readlink /var/run/docker.sock 2>/dev/null || echo a socket)) left to its owner" "test \"\$(readlink /var/run/docker.sock 2>/dev/null)\" != /run/kiri/docker.sock"
   fi
   if [ "$full" = 1 ]; then
+    check "default kiri install is headless (no /usr/lib/kiri/kiri-window)" "test ! -e /usr/lib/kiri/kiri-window"
+    check "kiri ui guides users to kiri-ui when absent" "! /usr/bin/kiri ui >/dev/null 2>&1 && /usr/bin/kiri ui 2>&1 | grep -q 'kiri-ui'"
     if [ "$slot_free" = 1 ]; then
       check "/usr/bin/docker is Kiri's (update-alternatives)" "readlink -f /usr/bin/docker | grep -q /usr/libexec/kiri/docker"
       cli=docker
@@ -121,6 +123,22 @@ host_test() { # name full(0|1)
     check "published port answers" "$cli rm -f kiri-pkg-web >/dev/null 2>&1; $cli run -d --name kiri-pkg-web -p 127.0.0.1:18083:80 nginx:alpine >/dev/null && for i in \$(seq 40); do curl -fs 127.0.0.1:18083 >/dev/null 2>&1 && break; sleep 0.5; done; curl -fs 127.0.0.1:18083 | grep -q 'Welcome to nginx'; r=\$?; $cli rm -f kiri-pkg-web >/dev/null 2>&1; [ \$r -eq 0 ]"
   else
     echo "  [skip] docker run (pass a static docker CLI dir as the 2nd argument)"
+  fi
+  if [ "$full" = 1 ]; then
+    local uipkg ui_install ui_remove
+    uipkg=$(pkgfile kiri-ui)
+    if [ -n "$uipkg" ]; then
+      if [ "$fmt" = deb ]; then
+        ui_install="DEBIAN_FRONTEND=noninteractive apt-get install -y -qq '$uipkg'"
+        ui_remove="dpkg -r kiri-ui"
+      else
+        ui_install="dnf install -y -q '$uipkg'"
+        ui_remove="rpm -e kiri-ui"
+      fi
+      check "install optional kiri-ui ($(basename "$uipkg"))" "$ui_install"
+      check "kiri-ui installs window binary, desktop entry, icons, and metainfo" "test -x /usr/lib/kiri/kiri-window && test -f /usr/share/applications/kiri.desktop && test -f /usr/share/icons/hicolor/scalable/apps/kiri.svg && test -f /usr/share/metainfo/dev.kiri.Kiri.metainfo.xml"
+      check "remove kiri-ui without stopping engine" "$ui_remove && test ! -e /usr/lib/kiri/kiri-window && systemctl is-active -q kiri"
+    fi
   fi
   check "$remove" "$remove"
   check "service stopped, binaries gone, data kept" "! systemctl is-active kiri && test ! -e /usr/bin/kiri && test ! -e /usr/lib/NetworkManager/conf.d/kiri.conf && test -d /var/lib/kiri"
