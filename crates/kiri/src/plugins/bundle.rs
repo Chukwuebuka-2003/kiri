@@ -300,6 +300,84 @@ pub fn fetch_verified_directory() -> Result<(serde_json::Value, String), String>
     Ok((parsed, verified_by))
 }
 
+/// Resolve a directory entry's `bundle` / `url` field to an allowed HTTPS URL.
+/// Relative names (e.g. `cloudflare-tunnel-0.2.0.kpkg`) resolve under
+/// `https://runkiri.com/plugins/`; absolute URLs must use HTTPS on `runkiri.com`
+/// or `github.com`.
+pub(crate) fn resolve_catalog_bundle_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("bundle URL is empty".into());
+    }
+    if let Some(host) = super::manifest::url_host(raw) {
+        if matches!(host.as_str(), "runkiri.com" | "github.com") {
+            return Ok(raw.to_owned());
+        }
+        return Err(format!("refused bundle host \"{host}\": must be runkiri.com or github.com"));
+    }
+    if super::manifest::safe_file_name(raw) && raw.ends_with(&format!(".{KPKG_EXT}")) {
+        return Ok(format!("https://runkiri.com/plugins/{raw}"));
+    }
+    Err(format!("invalid bundle reference \"{raw}\""))
+}
+
+/// Download a `.kpkg` bundle by plugin id from the verified official directory
+/// into a temporary file, verifying its size and expected SHA-256 (when listed).
+pub fn download_catalog_bundle(plugin_id: &str) -> Result<PathBuf, String> {
+    if !super::manifest::valid_id(plugin_id) {
+        return Err(format!("invalid plugin id \"{plugin_id}\""));
+    }
+    let (index, _verified_by) = fetch_verified_directory()?;
+    let plugins = index
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "plugin directory missing plugins array".to_owned())?;
+    let entry = plugins
+        .iter()
+        .find(|p| p.get("id").and_then(serde_json::Value::as_str) == Some(plugin_id))
+        .ok_or_else(|| format!("plugin \"{plugin_id}\" not found in official directory"))?;
+    let raw_bundle = entry
+        .get("bundle")
+        .or_else(|| entry.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("plugin \"{plugin_id}\" has no downloadable bundle yet"))?;
+    let url = resolve_catalog_bundle_url(raw_bundle)?;
+
+    let tls = kiri_image::tls_config(&kiri_image::roots::trusted());
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .max_redirects(3)
+        .build()
+        .into();
+
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("failed to download {plugin_id} bundle: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(MAX_KPKG_COMPRESSED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {plugin_id} bundle: {e}"))?;
+    if bytes.len() as u64 > MAX_KPKG_COMPRESSED_BYTES {
+        return Err(format!("{plugin_id} bundle exceeds maximum size limit"));
+    }
+    if let Some(want) = entry.get("sha256").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if !got.eq_ignore_ascii_case(want) {
+            return Err(format!("bundle digest mismatch for {plugin_id}: expected {want}, got {got}"));
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("kiri-catalog-{plugin_id}-{}.{KPKG_EXT}", std::process::id()));
+    fs::write(&tmp, &bytes).map_err(|e| format!("failed to write temporary bundle: {e}"))?;
+    Ok(tmp)
+}
+
 /// Pack a validated plugin directory into a `.kpkg` (`.tar.gz`) archive.
 /// If `key_path` is provided, signs the directory before packing.
 pub fn pack_dir(dir: &Path, out_path: Option<&Path>, key_path: Option<&Path>) -> Result<PackedResult, String> {

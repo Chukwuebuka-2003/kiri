@@ -787,6 +787,34 @@ impl Plugins {
         {
             return;
         }
+        // Automatically prune stale plugin share records when a container stops or
+        // is removed, even if the owning plugin is paused or offline.
+        if matches!(event, "container.stop" | "container.die" | "container.remove" | "container.destroy") {
+            let cid = data.get("id").and_then(Value::as_str).unwrap_or("").trim();
+            let cname = name.map(|s| s.trim().trim_start_matches('/')).unwrap_or("");
+            if (!cid.is_empty() || !cname.is_empty())
+                && let Ok(mut g) = self.inner.lock()
+            {
+                let mut changed = false;
+                for inst in g.installed.values_mut() {
+                    let before = inst.shares.len();
+                    inst.shares.retain(|k, _| {
+                        let key = k.trim().trim_start_matches('/');
+                        let hex_prefix = key.len() >= 12 && key.bytes().all(|b| b.is_ascii_hexdigit());
+                        let match_id = !cid.is_empty() && (key == cid || (hex_prefix && cid.starts_with(key)));
+                        let match_name = !cname.is_empty() && key == cname;
+                        !(match_id || match_name)
+                    });
+                    if inst.shares.len() != before {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.save_locked(&g);
+                    broadcast_plugins_locked(&mut g);
+                }
+            }
+        }
         let targets: Vec<String> = {
             let Ok(g) = self.inner.lock() else { return };
             g.installed
@@ -1085,6 +1113,41 @@ impl Plugins {
             }
             return reply;
         }
+        if op == "share.changed" {
+            let target = args["id"]
+                .as_str()
+                .or_else(|| args["container"].as_str())
+                .or_else(|| args["target"].as_str())
+                .unwrap_or("")
+                .trim();
+            if target.is_empty() {
+                return CallReply::Error("share.changed requires id or target".into());
+            }
+            let state = args["state"].as_str().unwrap_or("live").trim();
+            if !matches!(state, "starting" | "live" | "down") {
+                return CallReply::Error("share.changed state must be starting, live or down".into());
+            }
+            let why = args["why"].as_str().unwrap_or("").trim().chars().take(160).collect::<String>();
+            if let Ok(mut g) = self.inner.lock() {
+                if let Some(inst) = g.installed.get_mut(id) {
+                    if let Some(entry) = inst.shares.get_mut(target).and_then(Value::as_object_mut) {
+                        entry.insert("state".into(), json!(state));
+                        if why.is_empty() {
+                            entry.remove("why");
+                        } else {
+                            entry.insert("why".into(), json!(why));
+                        }
+                        if let Some(u) = args["url"].as_str().filter(|s| !s.is_empty()) {
+                            entry.insert("url".into(), json!(u.trim().chars().take(256).collect::<String>()));
+                        }
+                    }
+                }
+                self.save_locked(&g);
+                push_activity(&mut g, id, op, true, t0.elapsed(), &format!("{target}:{state}"));
+                broadcast_plugins_locked(&mut g);
+            }
+            return CallReply::Result(json!({ "ok": true }));
+        }
         if op == "tunnel.start" {
             let Some(cid) = args["container"].as_str().or_else(|| args["target"].as_str()) else {
                 return CallReply::Error("tunnel.start requires container".into());
@@ -1099,6 +1162,8 @@ impl Plugins {
             };
             let label = args["label"].as_str().unwrap_or("").trim().chars().take(32).collect::<String>();
             let url = args["url"].as_str().unwrap_or("").trim().chars().take(256).collect::<String>();
+            let state = if url.is_empty() { "starting" } else { "live" };
+            let target_addr = format!("host.kiri.internal:{host_port}");
             if let Ok(mut g) = self.inner.lock() {
                 if let Some(inst) = g.installed.get_mut(id) {
                     if !inst.shares.contains_key(cid) && inst.shares.len() >= 64 {
@@ -1108,16 +1173,25 @@ impl Plugins {
                     let lbl = if label.is_empty() { fallback.to_owned() } else { label };
                     inst.shares.insert(cid.to_owned(), json!({
                         "target": cid,
+                        "port": port,
                         "host_port": host_port,
                         "label": lbl,
                         "url": url,
+                        "state": state,
                     }));
                 }
                 self.save_locked(&g);
                 push_activity(&mut g, id, op, true, t0.elapsed(), &format!("{cid}:{host_port}"));
                 broadcast_plugins_locked(&mut g);
             }
-            return CallReply::Result(json!({ "ok": true, "host_port": host_port, "local_url": format!("http://127.0.0.1:{host_port}") }));
+            return CallReply::Result(json!({
+                "ok": true,
+                "host_port": host_port,
+                "local_url": format!("http://127.0.0.1:{host_port}"),
+                "target_addr": target_addr,
+                "target_url": format!("http://host.kiri.internal:{host_port}"),
+                "state": state,
+            }));
         }
         if op == "tunnel.stop" {
             let target = args["container"].as_str().or_else(|| args["target"].as_str()).unwrap_or("").trim();
@@ -1571,6 +1645,9 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "value": "",
                     "set": is_set,
                     "choices": s.choices,
+                    "group": s.group,
+                    "style": s.style,
+                    "when": s.when,
                 })
             } else {
                 let val = inst.settings.get(&s.key).cloned().unwrap_or_else(|| s.initial());
@@ -1581,6 +1658,9 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
                     "type": s.kind,
                     "value": val,
                     "choices": s.choices,
+                    "group": s.group,
+                    "style": s.style,
+                    "when": s.when,
                 })
             }
         })
@@ -1607,6 +1687,8 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
         "perms": m.perms(),
         "sites": m.needs.sites,
         "places": m.places(&inst.counts),
+        "account": m.account,
+        "groups": m.groups,
         "settings": settings,
         "status": inst.status,
         "shares": inst.shares,
@@ -2342,6 +2424,71 @@ type = "url"
         }
 
         let _ = plugins.remove("kpkg-sec");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tunnel_start_two_phase_and_stale_share_pruning_on_container_stop() {
+        struct PortBridge;
+        impl EngineBridge for PortBridge {
+            fn list_containers(&self) -> Vec<Value> { Vec::new() }
+            fn act_container(&self, _id: &str, _action: &str) -> Result<(), String> { Ok(()) }
+            fn list_images(&self) -> Vec<Value> { Vec::new() }
+            fn resolve_container_port(&self, _cid: &str, port: u16) -> Result<u16, String> {
+                Ok(port + 10000)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("kiri-tunnel-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            src.join(manifest::FILE),
+            "name = \"cf-test\"\ntitle = \"Cloudflare\"\nversion = \"0.1.0\"\npublisher = \"kiri\"\napi = \"1\"\n[run]\nwasm = \"plugin.wasm\"\n[adds]\nshare = [{ name = \"tunnel\", label = \"Cloudflare Tunnel\" }]\n[needs]\ncontainers = \"connect\"\n",
+        )
+        .unwrap();
+
+        let plugins = Plugins::load(root.join("plugins"));
+        plugins.set_bridge(Arc::new(PortBridge));
+        plugins.install(&src).unwrap();
+
+        // Phase 1: starting with empty URL returns target_addr and sets state="starting".
+        let phase1 = plugins.handle_call("cf-test", "tunnel.start", &json!({ "container": "web-app", "port": 3000, "url": "" }));
+        match phase1 {
+            CallReply::Result(v) => {
+                assert_eq!(v["host_port"], 13000);
+                assert_eq!(v["target_addr"], "host.kiri.internal:13000");
+                assert_eq!(v["target_url"], "http://host.kiri.internal:13000");
+                assert_eq!(v["state"], "starting");
+            }
+            other => panic!("unexpected phase1: {other:?}"),
+        }
+        assert_eq!(plugins.list()[0]["shares"]["web-app"]["state"], "starting");
+
+        // Phase 2: updating with live URL transitions state="live".
+        let phase2 = plugins.handle_call(
+            "cf-test",
+            "tunnel.start",
+            &json!({ "container": "web-app", "port": 3000, "url": "https://web.dev.acme.io" }),
+        );
+        assert!(matches!(phase2, CallReply::Result(ref v) if v["state"] == "live"));
+        assert_eq!(plugins.list()[0]["shares"]["web-app"]["url"], "https://web.dev.acme.io");
+        assert_eq!(plugins.list()[0]["shares"]["web-app"]["state"], "live");
+
+        // Second short-named share ("a") must NOT be pruned by an unrelated container ID starting with "a".
+        let _ = plugins.handle_call("cf-test", "tunnel.start", &json!({ "container": "a", "port": 8080, "url": "https://a.trycloudflare.com" }));
+        plugins.notify_event("container.stop", json!({ "id": "abcdef0123456789", "attributes": { "name": "unrelated" } }));
+        assert!(plugins.list()[0]["shares"].get("a").is_some(), "short container name must not match unrelated hex ID");
+
+        // Stopping "web-app" automatically prunes its stale share record.
+        plugins.notify_event("container.stop", json!({ "id": "deadbeef12345678", "attributes": { "name": "web-app" } }));
+        let shares = plugins.list()[0]["shares"].clone();
+        assert!(shares.get("web-app").is_none(), "stopped container share must be pruned: {shares}");
+        assert!(shares.get("a").is_some(), "other live share must remain");
+
+        let _ = plugins.remove("cf-test");
         let _ = fs::remove_dir_all(&root);
     }
 }

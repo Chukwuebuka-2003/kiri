@@ -116,7 +116,7 @@ pub fn spawn_container(manifest: &Manifest, dir: &Path) -> io::Result<(Child, St
     let seq = PLUGIN_CTR_SEQ.fetch_add(1, Ordering::Relaxed);
     let cname = format!("kiri-plugin-{}-{seq}", manifest.id);
     register_plugin_container(&cname);
-    match spawn_docker_run(&manifest.id, &cname, &image, run) {
+    match spawn_docker_run(manifest, &cname, &image, run) {
         Ok(child) => Ok((child, cname)),
         Err(e) => {
             unregister_plugin_container(&cname);
@@ -125,30 +125,59 @@ pub fn spawn_container(manifest: &Manifest, dir: &Path) -> io::Result<(Child, St
     }
 }
 
-fn spawn_docker_run(id: &str, cname: &str, image: &str, run: &Run) -> io::Result<Child> {
-    let mut cmd = docker_command().map_err(io::Error::other)?;
-    cmd.args([
-        "run",
-        "-i",
-        "--rm",
-        "--name",
-        cname,
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--log-driver=none",
-        "--ipc=none",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-        "--pids-limit=64",
-        "--cpus=1",
-        "--memory",
-        &run.memory.to_string(),
-        "--label",
-        &format!("kiri.plugin={id}"),
-        image,
+/// Share provider plugins (`[adds] share` + `[needs] containers = "connect"|"manage"`)
+/// need outbound network access for tunnel connectors (e.g. `cloudflared`) and
+/// `host.kiri.internal` to reach resolved container ports. Every other container
+/// plugin stays strictly isolated with `--network=none`.
+pub(crate) fn share_network_allowed(manifest: &Manifest) -> bool {
+    !manifest.adds.share.is_empty() && matches!(manifest.needs.containers.as_deref(), Some("connect" | "manage"))
+}
+
+pub(crate) fn image_scan_allowed(manifest: &Manifest) -> bool {
+    manifest.needs.images.as_deref() == Some("scan")
+}
+
+pub(crate) fn docker_run_args(manifest: &Manifest, cname: &str, image: &str, run: &Run) -> Vec<String> {
+    let share_net = share_network_allowed(manifest);
+    let scan_vol = image_scan_allowed(manifest);
+    let mut args = vec![
+        "run".to_owned(),
+        "-i".to_owned(),
+        "--rm".to_owned(),
+        "--name".to_owned(),
+        cname.to_owned(),
+    ];
+    if share_net {
+        args.push("--add-host=host.kiri.internal:host-gateway".to_owned());
+    } else {
+        args.push("--network=none".to_owned());
+    }
+    if scan_vol {
+        args.push("-v".to_owned());
+        args.push(format!("kiri-plugin-cache-{}:/var/cache/kiri-plugin", manifest.id));
+    }
+    args.extend([
+        "--read-only".to_owned(),
+        "--cap-drop=ALL".to_owned(),
+        "--security-opt=no-new-privileges".to_owned(),
+        "--log-driver=none".to_owned(),
+        "--ipc=none".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp:rw,noexec,nosuid,size=64m".to_owned(),
+        if share_net { "--pids-limit=128" } else { "--pids-limit=64" }.to_owned(),
+        "--cpus=1".to_owned(),
+        "--memory".to_owned(),
+        run.memory.to_string(),
+        "--label".to_owned(),
+        format!("kiri.plugin={}", manifest.id),
+        image.to_owned(),
     ]);
+    args
+}
+
+fn spawn_docker_run(manifest: &Manifest, cname: &str, image: &str, run: &Run) -> io::Result<Child> {
+    let mut cmd = docker_command().map_err(io::Error::other)?;
+    cmd.args(docker_run_args(manifest, cname, image, run));
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.spawn()
 }
@@ -479,7 +508,7 @@ pub fn http_fetch(allowed_sites: &[String], dynamic_sites: &[String], args: &Val
         let Some(host) = url_host(&url) else {
             return CallReply::Refused("Reach a site over https".into());
         };
-        if !allowed_sites.contains(&host) {
+        if !allowed_sites.iter().any(|p| super::manifest::site_matches(p, &host)) {
             return CallReply::Refused(format!("Reach {host}"));
         }
         let resolved = match resolve_checked_ips(&host, dynamic_sites.contains(&host)) {
@@ -895,5 +924,44 @@ mod tests {
         assert!(is_plugin_container("/kiri-plugin-real-99"));
         unregister_plugin_container("kiri-plugin-real-99");
         assert!(!is_plugin_container("kiri-plugin-real-99"));
+    }
+
+    #[test]
+    fn share_provider_network_gating_keeps_non_share_plugins_isolated() {
+        let img = format!("ghcr.io/runkiri/plugin-cf@sha256:{}", "a".repeat(64));
+        let parse = |extra: &str| {
+            let src = format!(
+                "name = \"test-net\"\ntitle = \"Test Net\"\nversion = \"0.1.0\"\npublisher = \"acme\"\napi = \"1\"\n[run]\nimage = \"{img}\"\n{extra}\n"
+            );
+            crate::plugins::manifest::parse(&src, &|_| None).unwrap()
+        };
+
+        // 1. Plain container plugin stays strictly isolated with --network=none.
+        let plain = parse("");
+        let plain_args = docker_run_args(&plain, "kiri-plugin-test-1", &img, plain.run.as_ref().unwrap());
+        assert!(plain_args.contains(&"--network=none".to_owned()));
+        assert!(!plain_args.iter().any(|a| a.contains("host.kiri.internal")));
+        assert!(plain_args.contains(&"--pids-limit=64".to_owned()));
+
+        // 2. Share plugin with only containers = "read" stays at --network=none.
+        let share_read = parse("[adds]\nshare = [{ name = \"t\", label = \"CF\" }]\n[needs]\ncontainers = \"read\"");
+        let sr_args = docker_run_args(&share_read, "kiri-plugin-test-2", &img, share_read.run.as_ref().unwrap());
+        assert!(sr_args.contains(&"--network=none".to_owned()));
+
+        // 3. Non-share plugin with containers = "connect" stays at --network=none.
+        let non_share_conn = parse("[needs]\ncontainers = \"connect\"");
+        let nsc_args = docker_run_args(&non_share_conn, "kiri-plugin-test-3", &img, non_share_conn.run.as_ref().unwrap());
+        assert!(nsc_args.contains(&"--network=none".to_owned()));
+
+        // 4. Share provider with containers = "connect" gets bridge + host.kiri.internal,
+        // while keeping every other sandbox hardening flag intact.
+        let share_conn = parse("[adds]\nshare = [{ name = \"t\", label = \"Cloudflare Tunnel\" }]\n[needs]\ncontainers = \"connect\"");
+        let sc_args = docker_run_args(&share_conn, "kiri-plugin-test-4", &img, share_conn.run.as_ref().unwrap());
+        assert!(!sc_args.contains(&"--network=none".to_owned()));
+        assert!(sc_args.contains(&"--add-host=host.kiri.internal:host-gateway".to_owned()));
+        assert!(sc_args.contains(&"--pids-limit=128".to_owned()));
+        for flag in ["--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--ipc=none", "--log-driver=none"] {
+            assert!(sc_args.contains(&flag.to_owned()), "missing hardening flag {flag}");
+        }
     }
 }

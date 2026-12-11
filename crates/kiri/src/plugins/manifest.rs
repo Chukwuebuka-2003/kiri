@@ -94,7 +94,39 @@ pub struct Command {
     pub args: String,
 }
 
-/// A way to share, a place to deploy to or a scanner.
+/// A way to share (`[adds] share`), with optional supported protocols
+/// (e.g. `["http"]`) and setting keys to draw inline in the Share picker.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ShareChoice {
+    pub name: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// Optional `[account]` block so Kiri renders a native Connect / status card.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Account {
+    pub service: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
+    #[serde(default)]
+    pub check: bool,
+}
+
+/// Optional `[[groups]]` sections for organizing Settings panes.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingGroup {
+    pub id: String,
+    pub title: String,
+}
+
+/// A place to deploy to or a scanner.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Named {
@@ -132,7 +164,7 @@ pub struct Adds {
     #[serde(default)]
     pub actions: Vec<Place>,
     #[serde(default)]
-    pub share: Vec<Named>,
+    pub share: Vec<ShareChoice>,
     #[serde(default)]
     pub deploy: Vec<Named>,
     #[serde(default)]
@@ -224,6 +256,12 @@ pub struct Setting {
     pub default: Value,
     #[serde(default)]
     pub choices: Vec<String>,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub when: std::collections::BTreeMap<String, Value>,
 }
 
 impl Setting {
@@ -310,6 +348,8 @@ pub struct Manifest {
     pub adds: Adds,
     pub window: Window,
     pub needs: Needs,
+    pub account: Option<Account>,
+    pub groups: Vec<SettingGroup>,
     pub settings: Vec<Setting>,
 }
 
@@ -364,6 +404,10 @@ struct Raw {
     #[serde(default)]
     needs: Needs,
     #[serde(default)]
+    account: Option<Account>,
+    #[serde(default)]
+    groups: Vec<SettingGroup>,
+    #[serde(default)]
     settings: Vec<Setting>,
 }
 
@@ -385,12 +429,22 @@ fn valid_key(s: &str) -> bool {
 /// A host name `http.fetch` may reach: a name with a dot, never an address
 /// or this machine.
 pub fn valid_site(s: &str) -> bool {
-    let labels: Vec<&str> = s.split('.').collect();
-    s.len() <= 253
+    let target = s.strip_prefix("*.").unwrap_or(s);
+    let labels: Vec<&str> = target.split('.').collect();
+    target.len() <= 253
         && labels.len() >= 2
         && labels.iter().all(|l| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !l.starts_with('-') && !l.ends_with('-'))
         && labels.last().is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_lowercase()))
         && !matches!(*labels.last().unwrap_or(&""), "localhost" | "local" | "internal")
+}
+
+/// Checks if `host` matches an allowlisted site entry (exact match or `*.domain.tld`).
+pub fn site_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        host.len() > suffix.len() + 1 && host.ends_with(suffix) && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+    } else {
+        pattern == host
+    }
 }
 
 /// `256MB`, `1GB`: bytes.
@@ -665,7 +719,8 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         p.text(&format!("command \"{}\" args", c.name), &c.args, 80, false);
     }
     p.places("action", &a.actions, 16);
-    p.named("share", &a.share);
+    let share_named: Vec<Named> = a.share.iter().map(|s| Named { name: s.name.clone(), label: s.label.clone() }).collect();
+    p.named("share", &share_named);
     p.named("deploy", &a.deploy);
     p.named("scan", &a.scan);
     if a.sandbox.len() > 4 {
@@ -735,8 +790,10 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
     if !matches!(n.containers.as_deref(), None | Some("read" | "connect" | "manage")) {
         p.add("needs containers: \"read\", \"connect\" or \"manage\"");
     }
+    if !matches!(n.images.as_deref(), None | Some("read" | "scan")) {
+        p.add("needs images: \"read\" or \"scan\"");
+    }
     for (field, val) in [
-        ("images", n.images.as_deref()),
         ("volumes", n.volumes.as_deref()),
         ("networks", n.networks.as_deref()),
         ("builds", n.builds.as_deref()),
@@ -771,6 +828,32 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         }
     }
 
+    if raw.groups.len() > 16 {
+        p.add("groups: 16 at most");
+    }
+    p.unique("group id", raw.groups.iter().map(|g| g.id.as_str()));
+    for grp in &raw.groups {
+        p.key("group id", &grp.id);
+        p.text(&format!("group \"{}\" title", grp.id), &grp.title, 40, true);
+    }
+    if let Some(acct) = &raw.account {
+        p.text("account service", &acct.service, 40, true);
+        if !acct.secret.is_empty() && !raw.settings.iter().any(|s| s.key == acct.secret && s.secret()) {
+            p.add(format!("account secret \"{}\": must match a type = \"secret\" setting key", acct.secret));
+        }
+    }
+    for sh in &a.share {
+        for proto in &sh.protocols {
+            if !matches!(proto.as_str(), "http" | "https" | "tcp" | "udp") {
+                p.add(format!("share \"{}\" protocol \"{proto}\": must be http, https, tcp or udp", sh.name));
+            }
+        }
+        for opt in &sh.options {
+            if !raw.settings.iter().any(|s| s.key == *opt) {
+                p.add(format!("share \"{}\" option \"{opt}\": must match a setting key", sh.name));
+            }
+        }
+    }
     if raw.settings.len() > 32 {
         p.add("settings: 32 at most");
     }
@@ -779,6 +862,21 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         p.key("setting key", &s.key);
         p.text(&format!("setting \"{}\" label", s.key), &s.label, LABEL_MAX, true);
         p.text(&format!("setting \"{}\" help", s.key), &s.help, 120, false);
+        if !s.group.is_empty() && !raw.groups.iter().any(|g| g.id == s.group) {
+            p.add(format!("setting \"{}\" group \"{}\": not declared in [[groups]]", s.key, s.group));
+        }
+        if !s.style.is_empty() {
+            if s.kind != "choice" {
+                p.add(format!("setting \"{}\" style: only for type = \"choice\"", s.key));
+            } else if !matches!(s.style.as_str(), "dropdown" | "segmented") {
+                p.add(format!("setting \"{}\" style: \"dropdown\" or \"segmented\"", s.key));
+            }
+        }
+        for wk in s.when.keys() {
+            if !raw.settings.iter().any(|o| o.key == *wk) {
+                p.add(format!("setting \"{}\" when \"{wk}\": must match a setting key", s.key));
+            }
+        }
         if !matches!(s.kind.as_str(), "text" | "url" | "number" | "switch" | "choice" | "secret") {
             p.add(format!("setting \"{}\" type: text, url, number, switch, choice or secret", s.key));
             continue;
@@ -813,7 +911,7 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
         return Err(p.0.join("\n"));
     }
     let title = if raw.title.trim().is_empty() { raw.name.clone() } else { raw.title.trim().to_owned() };
-    Ok(Manifest { id: raw.name, title, version: raw.version, publisher: raw.publisher, description: raw.description, homepage: raw.homepage, screenshots: raw.screenshots, mark, run, adds: raw.adds, window: raw.window, needs: raw.needs, settings: raw.settings })
+    Ok(Manifest { id: raw.name, title, version: raw.version, publisher: raw.publisher, description: raw.description, homepage: raw.homepage, screenshots: raw.screenshots, mark, run, adds: raw.adds, window: raw.window, needs: raw.needs, account: raw.account, groups: raw.groups, settings: raw.settings })
 }
 
 /// A plain file name: no folders, no `..`.
@@ -887,6 +985,7 @@ impl Manifest {
         line(matches!(n.containers.as_deref(), Some("connect" | "manage")), CONNECT_CONTAINERS);
         line(n.containers.as_deref() == Some("manage"), MANAGE_CONTAINERS);
         line(n.images.is_some(), READ_IMAGES);
+        line(n.images.as_deref() == Some("scan"), "Scan your images for vulnerabilities (read-only image export + plugin cache volume)");
         line(n.volumes.is_some(), READ_VOLUMES);
         line(n.networks.is_some(), READ_NETWORKS);
         line(n.builds.is_some(), READ_BUILDS);
@@ -902,6 +1001,12 @@ impl Manifest {
                 "Warning: can combine local container/secret data with outbound access ({})",
                 n.sites.join(", ")
             ));
+        }
+        if self.run.as_ref().is_some_and(|r| !r.is_wasm())
+            && !a.share.is_empty()
+            && matches!(n.containers.as_deref(), Some("connect" | "manage"))
+        {
+            out.push("Warning: runs as a networked container with direct outbound access and host.kiri.internal".into());
         }
         out
     }
@@ -966,7 +1071,7 @@ impl Manifest {
         let can_connect = matches!(n.containers.as_deref(), Some("connect" | "manage"));
         match op {
             "status.set" => need(w.status, STATUS),
-            "share.set" | "share.clear" | "tunnel.start" | "tunnel.stop" => need(!self.adds.share.is_empty(), "Be a way to share"),
+            "share.set" | "share.clear" | "share.changed" | "tunnel.start" | "tunnel.stop" => need(!self.adds.share.is_empty(), "Be a way to share"),
             "counts.set" => need(paged, PAGE),
             "notify" => need(w.notices, NOTICES),
             "refresh" => match args["place"].as_str() {
@@ -980,6 +1085,7 @@ impl Manifest {
             "container.http" | "container.tcp" => need(can_connect, CONNECT_CONTAINERS),
             "containers.act" => need(n.containers.as_deref() == Some("manage"), MANAGE_CONTAINERS),
             "images.list" | "image.inspect" => need(n.images.is_some(), READ_IMAGES),
+            "image.scan" => need(n.images.as_deref() == Some("scan"), "Scan your images for vulnerabilities"),
             "volumes.list" | "volume.inspect" => need(n.volumes.is_some(), READ_VOLUMES),
             "networks.list" => need(n.networks.is_some(), READ_NETWORKS),
             "builds.list" => need(n.builds.is_some(), READ_BUILDS),
@@ -989,7 +1095,7 @@ impl Manifest {
                 let host = args["url"].as_str().and_then(url_host);
                 let allowed = self.allowed_sites(settings);
                 match host {
-                    Some(h) if allowed.contains(&h) => Gate::Allowed,
+                    Some(h) if allowed.iter().any(|p| site_matches(p, &h)) => Gate::Allowed,
                     Some(h) => Gate::Refused(format!("Reach {h}")),
                     None => Gate::Refused("Reach a site over https".into()),
                 }
@@ -1170,5 +1276,73 @@ description = "Demo plugin"
         assert!(matches!(m.gate_with_settings("container.http", &json!({}), &empty), Gate::Refused(_)));
         assert!(matches!(m.gate_with_settings("containers.act", &json!({}), &empty), Gate::Refused(_)));
         assert_eq!(m.gate_with_settings("unknown.op", &json!({}), &empty), Gate::Unknown);
+    }
+
+    #[test]
+    fn share_provider_account_groups_when_style_and_image_scan_parse() {
+        let cf = r#"
+name = "cloudflare-tunnel"
+title = "Cloudflare Tunnel"
+version = "0.2.0"
+publisher = "kiri"
+api = "1"
+[run]
+wasm = "plugin.wasm"
+[adds]
+share = [{ name = "cloudflare", label = "Cloudflare", protocols = ["http"], options = ["kind"] }]
+[account]
+service = "Cloudflare"
+secret = "token"
+check = true
+[[groups]]
+id = "tunnels"
+title = "Tunnels"
+[[settings]]
+key = "token"
+label = "API Token"
+type = "secret"
+[[settings]]
+key = "kind"
+label = "Tunnel mode"
+type = "choice"
+style = "segmented"
+choices = ["quick", "named"]
+default = "quick"
+group = "tunnels"
+[[settings]]
+key = "domain"
+label = "Base domain"
+type = "text"
+group = "tunnels"
+when = { kind = "named" }
+[needs]
+containers = "connect"
+sites = ["api.cloudflare.com", "*.argotunnel.com"]
+"#;
+        let m = parse(cf, &|_| None).expect("valid share provider manifest");
+        assert_eq!(m.account.as_ref().unwrap().service, "Cloudflare");
+        assert_eq!(m.groups.len(), 1);
+        assert_eq!(m.adds.share[0].protocols, vec!["http"]);
+        assert_eq!(m.adds.share[0].options, vec!["kind"]);
+        assert_eq!(m.gate("http.fetch", &json!({"url": "https://region1.v2.argotunnel.com/connect"})), Gate::Allowed);
+        assert!(matches!(m.gate("http.fetch", &json!({"url": "https://argotunnel.com/connect"})), Gate::Refused(_)));
+        assert_eq!(m.gate("share.changed", &json!({"id": "web", "state": "down"})), Gate::Allowed);
+
+        let trivy = r#"
+name = "trivy-scan"
+title = "Trivy"
+version = "0.2.0"
+publisher = "kiri"
+api = "1"
+[run]
+wasm = "plugin.wasm"
+[adds]
+scan = [{ name = "trivy", label = "Trivy" }]
+[needs]
+images = "scan"
+"#;
+        let tm = parse(trivy, &|_| None).expect("valid trivy scan manifest");
+        assert_eq!(tm.gate("image.scan", &json!({})), Gate::Allowed);
+        assert!(tm.perms().iter().any(|p| p.contains("Scan your images")));
     }
 }

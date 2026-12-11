@@ -358,11 +358,19 @@ function renderCell(c, p) {
   return "";
 }
 
-function renderField(f, errMsg, allowSecret = false) {
+function settingVisible(f, vals) {
+  if (!f.when || typeof f.when !== "object") return true;
+  return Object.entries(f.when).every(([k, want]) => String(vals[k] ?? "") === String(want ?? ""));
+}
+
+function renderField(f, errMsg, allowSecret = false, allVals = null) {
+  if (allVals && !settingVisible(f, allVals)) return "";
   const k = plEsc(f.key);
   let ctl = "";
   if (f.type === "switch") {
     ctl = `<button type="button" class="plswitch" role="switch" aria-checked="${f.value ? "true" : "false"}" data-plfield="${k}" data-plswitch></button>`;
+  } else if (f.type === "choice" && f.style === "segmented") {
+    ctl = `<div class="seg" role="radiogroup" data-plseg="${k}"><input type="hidden" data-plfield="${k}" value="${plEsc(f.value ?? "")}">${(f.choices || []).map((c) => `<button type="button" class="${c === f.value ? "on" : ""}" data-plsegopt="${plEsc(c)}">${plEsc(c)}</button>`).join("")}</div>`;
   } else if (f.type === "choice") {
     ctl = `<select class="field" data-plfield="${k}" style="height:32px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:0 8px">${(f.choices || []).map((c) => `<option value="${plEsc(c)}" ${c === f.value ? "selected" : ""}>${plEsc(c)}</option>`).join("")}</select>`;
   } else if (f.type === "secret" && allowSecret) {
@@ -371,7 +379,30 @@ function renderField(f, errMsg, allowSecret = false) {
     const t = f.type === "number" ? "number" : f.type === "url" ? "url" : "text";
     ctl = `<input class="field" type="${t}" data-plfield="${k}" value="${plEsc(f.value ?? "")}" style="width:${f.type === "number" ? 96 : 260}px">`;
   }
-  return `<div class="pref"><span class="t">${plEsc(f.label)}</span><span class="d">${plEsc(f.help || "")}${errMsg ? `<div class="plerr">${plEsc(errMsg)}</div>` : ""}</span>${ctl}</div>`;
+  const whenAttr = f.when && Object.keys(f.when).length ? ` data-plwhen="${plEsc(JSON.stringify(f.when))}"` : "";
+  return `<div class="pref"${whenAttr}><span class="t">${plEsc(f.label)}</span><span class="d">${plEsc(f.help || "")}${errMsg ? `<div class="plerr">${plEsc(errMsg)}</div>` : ""}</span>${ctl}</div>`;
+}
+
+function renderGroupedSettings(p, errs) {
+  const fields = p.settings || [];
+  if (!fields.length) return "";
+  const vals = Object.fromEntries(fields.map((f) => [f.key, f.value]));
+  const groups = p.groups || [];
+  let html = "";
+  if (p.account?.service) {
+    const secField = p.account.secret ? fields.find((f) => f.key === p.account.secret) : null;
+    const connected = secField ? !!secField.set : false;
+    html += `<div class="pref"><span class="t">${plEsc(p.account.service)} account</span><span class="d">${connected ? "Credentials stored in Keychain." : "Connect your account to enable named tunnels and zone sync."}</span><span style="display:inline-flex;align-items:center;gap:8px"><span class="plbadge ${connected ? "good" : ""}">${connected ? "Connected" : "Not connected"}</span>${p.account.check && p.on ? `<button type="button" class="btn sm" data-placctcheck="${plEsc(p.id)}">Check</button>` : ""}</span></div>`;
+  }
+  const ungrouped = fields.filter((f) => !f.group);
+  html += ungrouped.map((f) => renderField(f, errs[f.key], true, vals)).join("");
+  for (const g of groups) {
+    const gf = fields.filter((f) => f.group === g.id);
+    if (!gf.length) continue;
+    html += `<div style="margin-top:12px;font:600 var(--fs-small) var(--ui-font);color:var(--faint);text-transform:uppercase;letter-spacing:.05em">${plEsc(g.title)}</div>`;
+    html += gf.map((f) => renderField(f, errs[f.key], true, vals)).join("");
+  }
+  return html;
 }
 
 function renderBlocks(list, p) {
@@ -774,8 +805,14 @@ function decorateShareCells(tbl) {
       b.type = "button";
       b.dataset.plshare = p.id;
       b.dataset.plgo = `view:share:${p.id}`;
-      b.title = `${t.label} active — click to manage`;
-      b.innerHTML = `${plMark(p, 12)}<span>${plEsc(t.label)}</span>`;
+      const shortHost = t.url ? t.url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : "";
+      const text = shortHost || (t.state === "starting" ? `${t.label}…` : t.label);
+      b.title = t.url
+        ? `${t.label}: ${t.url} (click to manage)`
+        : t.state === "starting"
+          ? `${t.label} starting...`
+          : `${t.label} active (click to manage)`;
+      b.innerHTML = `${plMark(p, 12)}<span>${plEsc(text)}</span>`;
       wrap.append(b);
     }
     const add = document.createElement("button");
@@ -983,7 +1020,7 @@ function decorateSettings() {
         ${installed ? `<div class="pldetail-sec">
           <h4>Settings</h4>
           ${hasPage ? `<div class="pref"><span class="t">Show in sidebar</span><span class="d">Pin a shortcut to ${plEsc(p.name)} in Kiri's sidebar.</span><button type="button" class="plswitch" role="switch" aria-checked="${isPinned ? "true" : "false"}" data-plpin="${plEsc(p.id)}"></button></div>` : ""}
-          ${p.settings?.length ? p.settings.map((f) => renderField(f, errs[f.key], true)).join("") : (!hasPage ? `<div class="pref"><span class="t">No settings</span><span class="d">This plugin works out of the box with no configuration.</span></div>` : "")}
+          ${p.settings?.length ? renderGroupedSettings(p, errs) : (!hasPage ? `<div class="pref"><span class="t">No settings</span><span class="d">This plugin works out of the box with no configuration.</span></div>` : "")}
           ${p.settings?.length ? `<div style="display:flex;justify-content:flex-end;margin-top:8px"><button type="submit" class="btn sm primary">Save settings</button></div>` : ""}
         </div>` : ""}
         <div class="pldetail-sec">
@@ -1224,9 +1261,12 @@ document.addEventListener("click", (ev) => {
       const items = [
         [`${ic("globe", "kiriown")}Kiri Share<small>${kiriActive ? "Active" : "Public link"}</small>`, `data-plshkiri="${plEsc(name)}"`],
         ...shareProviders.flatMap((p) => (p.places.share || []).map((s) => {
-          const on = activePl.some((x) => x.pluginId === p.id);
+          const active = activePl.find((x) => x.pluginId === p.id);
+          const hint = active
+            ? (active.url ? active.url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : active.state === "starting" ? "Starting..." : "Active")
+            : (p.publisher || "");
           return [
-            `${plMark(p, 14)}${plEsc(s.label)}<small>${on ? "Active" : plEsc(p.publisher || "")}</small>`,
+            `${plMark(p, 14)}${plEsc(s.label)}<small>${plEsc(hint)}</small>`,
             `data-plshplug="${plEsc(p.id)}|${plEsc(s.name)}|${plEsc(name)}"`,
           ];
         })),
@@ -1253,6 +1293,35 @@ document.addEventListener("click", (ev) => {
     }
     const ctr = ctrOf(cnameArg);
     return runAction(pid, `share:${sname}`, ctr ? toTargetPayload("container", ctr) : { kind: "container", name: cnameArg }, null);
+  }
+  if ((el = t("[data-plsegopt]"))) {
+    ev.stopPropagation();
+    const seg = el.closest("[data-plseg]");
+    if (seg) {
+      const val = el.dataset.plsegopt;
+      const inp = seg.querySelector("input[data-plfield]");
+      if (inp) inp.value = val;
+      seg.querySelectorAll("[data-plsegopt]").forEach((b) => b.classList.toggle("on", b === el));
+      const form = seg.closest("form[data-plsettings]");
+      if (form) {
+        const pid = form.dataset.plsettings;
+        const p = P.byId[pid];
+        if (p?.settings) {
+          const f = p.settings.find((x) => x.key === seg.dataset.plseg);
+          if (f) f.value = val;
+          render();
+        }
+      }
+    }
+    return;
+  }
+  if ((el = t("[data-placctcheck]"))) {
+    ev.stopPropagation();
+    const pid = el.dataset.placctcheck;
+    return runJob(pid, { kind: "settings.check" }).then((res) => {
+      if (res?.ok) toast?.(`${res.who || pid}: ${res.detail || "Connected"}`);
+      else if (res?.error) toast?.(res.error);
+    }).catch((e) => toast?.(String(e)));
   }
   if ((el = t("[data-plpin]"))) {
     ev.stopPropagation();
@@ -1563,6 +1632,8 @@ function syncShareTunnels() {
         pluginId: p.id,
         label: (info?.label || p.places?.share?.[0]?.label || p.name).replace(/\s+Tunnel$/i, ""),
         url: info?.url || "",
+        state: info?.state || (info?.url ? "live" : "starting"),
+        hostPort: info?.host_port || 0,
       });
     }
   }

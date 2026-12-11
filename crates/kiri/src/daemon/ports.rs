@@ -4417,7 +4417,18 @@ mod tests {
         let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         drop(fd);
         drop(pipe_w);
-        let again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
+        // Retry briefly while `sleep 30` is still alive: an unrelated parallel
+        // test using `libc::fork()` without `exec` can briefly hold a copy of
+        // `fd` until that short-lived test child exits, whereas `sleep 30`
+        // would hold the port for the full 30 seconds if FD_CLOEXEC were broken.
+        let mut again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
+        for _ in 0..25 {
+            if again.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
+        }
         let mut pipe_file = std::fs::File::from(pipe_r);
         let mut buf = [0u8; 1];
         let eof = pipe_file.read(&mut buf);
