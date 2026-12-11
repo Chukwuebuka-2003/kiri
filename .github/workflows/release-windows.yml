@@ -57,9 +57,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?)$') { throw "not a release tag: $env:TAG" }
           $v = $Matches[1]
+          # A Windows checkout has CRLF line endings, and .NET's $ matches only
+          # before \n, so the pattern allows the \r and leaves it in place.
           $toml = Get-Content Cargo.toml -Raw
-          if ($toml -notmatch '(?m)^version = "0\.0\.0"$') { throw 'Cargo.toml has no version = "0.0.0" line' }
-          ($toml -replace '(?m)^version = "0\.0\.0"$', "version = `"$v`"") | Set-Content Cargo.toml -NoNewline
+          if ($toml -notmatch '(?m)^version = "0\.0\.0"(?=\r?$)') { throw 'Cargo.toml has no version = "0.0.0" line' }
+          ($toml -replace '(?m)^version = "0\.0\.0"(?=\r?$)', "version = `"$v`"") | Set-Content Cargo.toml -NoNewline
           "version=$v" >> $env:GITHUB_OUTPUT
 
       # cargo xtask windows builds the Linux half in WSL (the default distro,
