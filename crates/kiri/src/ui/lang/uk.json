@@ -456,7 +456,7 @@
   "It restarts, so open connections drop.": "Він перезапуститься, тож відкриті з’єднання обірвуться.",
   "It stays up while Kiri is running.": "Працює, поки запущено Kiri.",
   "It takes effect when it next starts.": "Набуде чинності під час наступного запуску.",
-  "It works with serial adapters, Zigbee sticks, mice and keyboards; webcams and audio aren't supported yet.": "Працює з послідовними адаптерами, Zigbee-стиками, мишами й клавіатурами; вебкамери й звук поки не підтримуються.",
+  "It works with serial adapters, Zigbee sticks, mice and keyboards; webcams and audio aren't supported yet.": "Працює з послідовними адаптерами, модулями Zigbee, мишами й клавіатурами; вебкамери й звук поки не підтримуються.",
   "It wrote nothing to its log.": "Він нічого не записав у журнал.",
   "It's a network interface inside Linux, not a device file.": "У Linux це мережевий інтерфейс, а не файл пристрою.",
   "It's deleted, with its files and unnamed volumes. Named volumes stay.": "Його буде видалено разом із файлами й безіменними томами. Іменовані томи залишаться.",
