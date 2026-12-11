@@ -3943,7 +3943,7 @@ impl Engine {
             .values()
             .filter(|c| watches_host_binds(c))
             .flat_map(|c| c.spec.mounts.iter())
-            .filter_map(|m| m.split('\t').next()?.strip_prefix("/mnt/mac").filter(|p| p.starts_with('/')).map(str::to_owned))
+            .filter_map(|m| crate::guest::mac_host_path(m.split('\t').next()?))
             .collect();
         out.sort();
         out.dedup();

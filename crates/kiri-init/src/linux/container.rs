@@ -2354,7 +2354,7 @@ fn resolve_deepest_mount_path(raw: &Path) -> io::Result<PathBuf> {
 
 /// Guards container and volume bind mount sources inside the macOS VM so
 /// `/`, `/mnt`, `/mnt/mac`, indirect `/proc/<pid>/root/mnt/mac` or VM symlinks
-/// into `/mnt/mac`, and symlinks escaping `/mnt/mac/{Users,Volumes,private}`
+/// into `/mnt/mac`, and symlinks escaping `/mnt/mac/{Users,Volumes,private,opt,usr-local}`
 /// are refused before directory creation or `mount(2)`.
 pub(super) fn check_vm_mount_source(raw: &str) -> io::Result<()> {
     check_vm_mount_source_for(raw, !super::transport::is_host_process(), Path::new("/"))
@@ -2389,7 +2389,13 @@ fn check_vm_mount_source_for(raw: &str, in_vm: bool, vm_root: &Path) -> io::Resu
         return Err(deny("indirect mount of /mnt/mac is not permitted"));
     }
     if from_mac {
-        let allowed = [mnt_mac.join("Users"), mnt_mac.join("Volumes"), mnt_mac.join("private")];
+        let allowed = [
+            mnt_mac.join("Users"),
+            mnt_mac.join("Volumes"),
+            mnt_mac.join("private"),
+            mnt_mac.join("opt"),
+            mnt_mac.join("usr-local"),
+        ];
         if !allowed.iter().any(|dir| resolved == *dir || resolved.starts_with(dir)) {
             return Err(deny("mount source escapes shared Mac directories"));
         }
@@ -2661,12 +2667,20 @@ mod mount_and_etc_security_tests {
         fs::create_dir_all(vm.join("mnt/mac/Users/alice/proj")).unwrap();
         fs::create_dir_all(vm.join("mnt/mac/Volumes/ext")).unwrap();
         fs::create_dir_all(vm.join("mnt/mac/private/tmp")).unwrap();
+        fs::create_dir_all(vm.join("mnt/mac/opt/my-code")).unwrap();
+        fs::create_dir_all(vm.join("mnt/mac/usr-local/share")).unwrap();
         fs::create_dir_all(vm.join("mnt/mac/unshared")).unwrap();
         fs::create_dir_all(vm.join("opt")).unwrap();
         fs::create_dir_all(vm.join("var/lib/kiri/volumes/v1/_data")).unwrap();
 
         // Symlink outside /mnt/mac pointing into /mnt/mac (indirect mount).
         symlink(vm.join("mnt/mac/Users/alice"), vm.join("opt/mac_link")).unwrap();
+        symlink(vm.join("mnt/mac/usr-local/share"), vm.join("opt/usr_local_link")).unwrap();
+        // Symlinks inside /mnt/mac/opt and /mnt/mac/usr-local escaping to VM or unshared dirs.
+        symlink("../../..", vm.join("mnt/mac/opt/my-code/to_mac")).unwrap();
+        symlink("../../../../var/lib/kiri", vm.join("mnt/mac/opt/my-code/to_vm")).unwrap();
+        symlink("../../unshared", vm.join("mnt/mac/usr-local/share/to_unshared")).unwrap();
+        symlink("../../../../var/lib/kiri", vm.join("mnt/mac/usr-local/share/to_vm")).unwrap();
         // Symlinks inside /mnt/mac/Users escaping to /, /mnt, /mnt/mac, or VM /var/lib/kiri.
         symlink("../../../..", vm.join("mnt/mac/Users/alice/proj/to_mac")).unwrap();
         symlink("../../../../..", vm.join("mnt/mac/Users/alice/proj/to_mnt")).unwrap();
@@ -2683,6 +2697,8 @@ mod mount_and_etc_security_tests {
             "/mnt/mac/Users/alice/proj/dangling_inside",
             "/mnt/mac/Volumes/ext",
             "/mnt/mac/private/tmp/work",
+            "/mnt/mac/opt/my-code",
+            "/mnt/mac/usr-local/share",
             "/var/lib/kiri/volumes/v1/_data",
             "/opt/plain_vm_dir",
         ] {
@@ -2698,8 +2714,19 @@ mod mount_and_etc_security_tests {
             "/mnt/mac/Users/..",
             "/mnt/mac/Users/alice/proj/../../../../",
             "/mnt/mac/unshared",
+            "/mnt/mac/usr",
+            "/mnt/mac/usr/bin",
+            "/mnt/mac/usr/local",
+            "/mnt/mac/usr-local2",
+            "/mnt/mac/opt/..",
+            "/mnt/mac/usr-local/..",
             "/opt/mac_link",
             "/opt/mac_link/proj",
+            "/opt/usr_local_link",
+            "/mnt/mac/opt/my-code/to_mac",
+            "/mnt/mac/opt/my-code/to_vm",
+            "/mnt/mac/usr-local/share/to_unshared",
+            "/mnt/mac/usr-local/share/to_vm",
             "/mnt/mac/Users/alice/proj/to_mac",
             "/mnt/mac/Users/alice/proj/to_mnt",
             "/mnt/mac/Users/alice/proj/to_root",

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #365 macOS bind mounts: allow sharing `/opt` and `/usr/local` (unreleased)
+- Fixes: #365 (folders under `/opt` and `/usr/local` on macOS were outside `MAC_SHARES` and `mac_share_dirs()`, so bind-mounting them mapped to empty VM folders instead of the Mac's files. Adds `/opt` and `/usr/local` to `MAC_SHARES`, shares them in `mac_share_dirs()` when present on the Mac with `/usr/local` exposed under single-component share name `usr-local` so `/usr` itself is never shared, wires `mac_guest_path`/`mac_host_path` through bind translation and FSEvents watching, and allows `/mnt/mac/opt` and `/mnt/mac/usr-local` in `kiri-init`'s `check_vm_mount_source_for`)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri/src/guest.rs::the_share_is_the_macs_folders_not_the_disk`, `crates/kiri/src/daemon/api.rs::mac_shares_and_vm_paths`, `crates/kiri-init/src/linux/container.rs::vm_mount_source_guard_blocks_share_escapes_and_indirect_mac_mounts`
+
 ### #1176 follow-up macOS setup: keep SYSTEM_PLUGIN_DIRS to Docker CLI's own system dirs (unreleased)
 - Fixes: #1309 (#1176 added `/opt/homebrew/lib/docker/cli-plugins`, `$HOMEBREW_PREFIX/lib/docker/cli-plugins`, and NixOS plugin directories to `SYSTEM_PLUGIN_DIRS` in `crates/kiri/src/setup.rs`, assuming the `docker` CLI searches them automatically; upstream `docker/cli` only searches `/usr/local/lib/docker/cli-plugins`, `/usr/local/libexec/docker/cli-plugins`, `/usr/lib/docker/cli-plugins`, `/usr/libexec/docker/cli-plugins`, `~/.docker/cli-plugins`, and `cliPluginsExtraDirs`, so upgrading from 0.3.0 to 0.3.1 or 0.3.2 on a Mac with an unconfigured Homebrew `docker-compose` binary removed Kiri's `cliPluginsExtraDirs` entry without symlinking `docker-compose` into `~/.docker/cli-plugins`, breaking `docker compose` and the Compose view with `unknown flag: --ansi`. Restricts `SYSTEM_PLUGIN_DIRS` in `crates/kiri/src/setup.rs` to those four standard directories and removes `system_plugin_dirs()`, while also running `setup_cli_plugins_in` in `relink_cli_plugins_in` when migrating Kiri Lite from a `cliPluginsExtraDirs`-only config)
 - Caused: none known

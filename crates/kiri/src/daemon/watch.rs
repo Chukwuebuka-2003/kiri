@@ -25,8 +25,6 @@ use std::time::{Duration, Instant};
 
 use super::engine::Engine;
 
-/// Where the Mac's filesystem is mounted in the VM.
-const MAC_ROOT: &str = "/mnt/mac";
 /// How often the set of bind sources is looked at again.
 const RESCAN: Duration = Duration::from_secs(1);
 /// Keep watching a bind source across back-to-back `docker run --rm -v` gaps
@@ -163,8 +161,9 @@ fn lines(first: Vec<(String, u32)>, rx: &Receiver<Vec<(String, u32)>>, roots: &[
     }
     let mut out = Vec::new();
     for path in order {
+        let guest = crate::guest::mac_guest_path(&path);
         for op in known.check(&path, flags[&path]) {
-            out.push(format!("{op}\t{MAC_ROOT}{path}"));
+            out.push(format!("{op}\t{guest}"));
         }
     }
     out

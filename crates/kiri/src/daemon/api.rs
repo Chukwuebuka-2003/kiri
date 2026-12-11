@@ -2397,9 +2397,9 @@ const MAC_ROOT: &str = "";
 /// Desktop and OrbStack: kind's `-v /lib/modules:/lib/modules:ro` must not
 /// try to make /lib/modules on the Mac's read-only root.
 ///
-/// Only the folders these resolve to are shared with the guest — see
-/// `crate::guest::mac_share_dirs` — so this list cannot widen the share.
-const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders"];
+/// Only the folders these resolve to are shared with the guest (see
+/// `crate::guest::mac_share_dirs`), so this list cannot widen the share.
+const MAC_SHARES: &[&str] = &["/Users", "/Volumes", "/private", "/tmp", "/var/folders", "/opt", "/usr/local"];
 
 fn mac_shared(src: &str) -> bool {
     let clean = lexical_path(src);
@@ -2534,7 +2534,17 @@ pub(super) fn guest_bind_source(src: &str) -> Result<String, Error> {
     if !cfg!(target_os = "macos") {
         return Ok(src.to_owned());
     }
-    Ok(mac_source(src)?.map_or_else(|| src.to_owned(), |real| format!("{MAC_ROOT}{real}")))
+    match mac_source(src)? {
+        Some(real) => {
+            if let Some(root) = crate::guest::mac_optional_share_missing_at_boot(&real) {
+                return Err(Error::BadRequest(format!(
+                    "cannot mount {src}: {root} was not present when Kiri started; restart Kiri to share it with the VM"
+                )));
+            }
+            Ok(crate::guest::mac_guest_path(&real))
+        }
+        None => Ok(src.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -2722,7 +2732,25 @@ fn revalidate_mounts_for_selinux(
                         return Err(Error::BadRequest(format!("invalid mount source {src}: must be an absolute path")));
                     }
                     let fresh = match mac_source(src)? {
-                        Some(real) => format!("{mac_root}{real}"),
+                        Some(real) => {
+                            let is_optional_share = real == "/opt"
+                                || real.starts_with("/opt/")
+                                || real == "/usr/local"
+                                || real.starts_with("/usr/local/");
+                            let was_mac = old_src.strip_prefix(mac_root).is_some_and(|p| p.starts_with('/'));
+                            if !was_mac && is_optional_share && std::fs::symlink_metadata(&real).is_err() {
+                                // Pre-upgrade VM-local path under /opt or /usr/local that does not
+                                // exist on the Mac: keep the VM path so upgrading does not hide it.
+                                old_src.to_owned()
+                            } else {
+                                if let Some(root) = crate::guest::mac_optional_share_missing_at_boot(&real) {
+                                    return Err(Error::BadRequest(format!(
+                                        "cannot mount {src}: {root} was not present when Kiri started; restart Kiri to share it with the VM"
+                                    )));
+                                }
+                                crate::guest::mac_guest_path(&real)
+                            }
+                        }
                         None => {
                             if guest_share_path(old_src, mac_root) {
                                 return Err(Error::BadRequest(format!(
@@ -2781,7 +2809,17 @@ fn revalidate_mounts_for_selinux(
                             {
                                 let raw_dev = v.options.get("device").map_or("", String::as_str);
                                 let trans = volume_bind_source(raw_dev, super::binds::wsl(), v.wsl_distro.as_deref(), false)?;
-                                let fresh_dev = mac_source(&trans)?.map_or(trans, |r| format!("{mac_root}{r}"));
+                                let fresh_dev = match mac_source(&trans)? {
+                                    Some(r) => {
+                                        if let Some(root) = crate::guest::mac_optional_share_missing_at_boot(&r) {
+                                            return Err(Error::BadRequest(format!(
+                                                "cannot mount volume device {raw_dev}: {root} was not present when Kiri started; restart Kiri to share it with the VM"
+                                            )));
+                                        }
+                                        crate::guest::mac_guest_path(&r)
+                                    }
+                                    None => trans,
+                                };
                                 let sub_tail = line_subpath.map_or_else(String::new, |s| format!("\tsubpath={s}"));
                                 out.push(format!("{old_src}\t{dst}\t{words}\t{kind}\t{fresh_dev}\t{flags_hex}\t{data}{sub_tail}"));
                                 continue;
@@ -3223,7 +3261,18 @@ fn prepare_bind_source_at(
         if !create_missing {
             return Err(Error::BadRequest(format!("invalid mount config for type \"bind\": bind source path does not exist: {src}")));
         }
-        super::binds::make_source(&p).map_err(Error::Io)?;
+        super::binds::make_source(&p).map_err(|e| {
+            if cfg!(target_os = "macos")
+                && matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+                && (src == "/opt" || src.starts_with("/opt/") || src == "/usr/local" || src.starts_with("/usr/local/"))
+            {
+                Error::BadRequest(format!(
+                    "cannot create bind source {src} on the Mac ({e}): create the folder on the Mac first"
+                ))
+            } else {
+                Error::Io(e)
+            }
+        })?;
     }
     Ok(())
 }
@@ -8547,10 +8596,43 @@ mod tests {
 
     #[test]
     fn mac_shares_and_vm_paths() {
-        for p in ["/Users", "/Users/me/src", "/Volumes/ext", "/private/tmp/x", "/private/etc/hosts", "/tmp", "/tmp/kind", "/var/folders/ab/T"] {
+        for p in [
+            "/Users",
+            "/Users/me/src",
+            "/Volumes/ext",
+            "/private/tmp/x",
+            "/private/etc/hosts",
+            "/tmp",
+            "/tmp/kind",
+            "/var/folders/ab/T",
+            "/opt",
+            "/opt/my-code",
+            "/usr/local",
+            "/usr/local/share/app",
+        ] {
             assert!(mac_shared(p), "{p} should come from the Mac");
         }
-        for p in ["/lib/modules", "/etc/hostname", "/var/lib/x", "/var", "/run/foo", "/Users2", "/tmpx", "/privatefoo", "/var/folders2", "/", "/Users/..", "/tmp/..", "/Users/me/../.."] {
+        for p in [
+            "/lib/modules",
+            "/etc/hostname",
+            "/var/lib/x",
+            "/var",
+            "/run/foo",
+            "/Users2",
+            "/tmpx",
+            "/privatefoo",
+            "/var/folders2",
+            "/opt2",
+            "/usr",
+            "/usr/bin",
+            "/usr/local2",
+            "/",
+            "/Users/..",
+            "/tmp/..",
+            "/opt/..",
+            "/usr/local/..",
+            "/Users/me/../..",
+        ] {
             assert!(!mac_shared(p), "{p} should be the VM's");
         }
     }
@@ -8585,6 +8667,30 @@ mod tests {
         let real = std::fs::canonicalize(dir.join("real")).unwrap();
         assert_eq!(mac_source(dir.join("link").to_str().unwrap()).unwrap().as_deref(), real.to_str());
         assert_eq!(mac_source("/tmp/kiri-no-such-path").unwrap().as_deref(), Some("/private/tmp/kiri-no-such-path"));
+        assert_eq!(guest_bind_source("/opt/kiri-no-such-path").unwrap(), "/mnt/mac/opt/kiri-no-such-path");
+        assert_eq!(guest_bind_source("/usr/local/kiri-no-such-path").unwrap(), "/mnt/mac/usr-local/kiri-no-such-path");
+        assert_eq!(guest_bind_source("/usr/bin/env").unwrap(), "/usr/bin/env");
+        // Poison / traversal paths out of /opt and /usr/local never map into /mnt/mac.
+        for poison in [
+            "/opt/../etc/passwd",
+            "/usr/local/../bin/sh",
+            "/usr/local/../../System/Library",
+            "/opt/./../var/run",
+            "/usr",
+            "/usr/bin",
+            "/opt2/proj",
+            "/usr/local2/proj",
+        ] {
+            assert!(!mac_shared(poison), "{poison} must not match MAC_SHARES");
+        }
+        // Symlink inside a shared folder escaping to /usr/bin (outside /usr/local) is refused.
+        std::os::unix::fs::symlink("/usr/bin", dir.join("escape_usr_bin")).unwrap();
+        assert!(matches!(mac_source(dir.join("escape_usr_bin").to_str().unwrap()), Err(Error::BadRequest(_))));
+        assert!(matches!(guest_bind_source(dir.join("escape_usr_bin").to_str().unwrap()), Err(Error::BadRequest(_))));
+        // Direct /mnt/mac/opt and /mnt/mac/usr-local host-supplied paths remain rejected.
+        assert!(super::guest_share_path("/mnt/mac/opt/proj", "/mnt/mac"));
+        assert!(super::guest_share_path("/mnt/mac/usr-local/share", "/mnt/mac"));
+        assert!(super::guest_share_path("/proc/self/root/mnt/mac/opt", "/mnt/mac"));
         assert!(matches!(mac_source(dir.join("escape_root").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_sys").to_str().unwrap()), Err(Error::BadRequest(_))));
         assert!(matches!(mac_source(dir.join("escape_dangling").to_str().unwrap()), Err(Error::BadRequest(_))));
@@ -12031,5 +12137,39 @@ mod ps_port_filter_tests {
             assert!(is_image_reserved_label(label), "{label} must be image-reserved");
             assert!(is_host_only_control_label(label), "{label} must be host-only control label");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn revalidate_preserves_usr_local_share_path_and_preupgrade_vm_opt() {
+        let root = std::env::temp_dir().join(format!("kiri-reval-usr-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = super::super::engine::boot_without_vm(&root);
+
+        // Register a bind-driver named volume pointing into /usr/local.
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("type".into(), "none".into());
+        opts.insert("o".into(), "bind".into());
+        opts.insert("device".into(), "/usr/local/kiri-test-vol".into());
+        engine.volume_ensure_with_distro("ulvol", Value::Null, opts, None).unwrap();
+
+        let guest = vec![
+            "/mnt/mac/usr-local/kiri-test-bind\t/bind\t".to_owned(),
+            "/var/lib/kiri/volumes/ulvol/_data\t/vol\tcreate,copyup\tnone\t/mnt/mac/usr-local/kiri-test-vol\t1000\t".to_owned(),
+            // Pre-upgrade VM-local /opt path (old_src was not under /mnt/mac, and does not exist on Mac).
+            "/opt/kiri-preupgrade-vm-only-nonexistent\t/vmopt\t".to_owned(),
+        ];
+        let info = vec![
+            json!({"Type": "bind", "Source": "/usr/local/kiri-test-bind", "Destination": "/bind"}),
+            json!({"Type": "volume", "Name": "ulvol", "Source": "/var/lib/kiri/volumes/ulvol/_data", "Destination": "/vol"}),
+            json!({"Type": "bind", "Source": "/opt/kiri-preupgrade-vm-only-nonexistent", "Destination": "/vmopt"}),
+        ];
+        let out = super::revalidate_mounts_for(&engine, &guest, &info, |_| None, true).unwrap();
+        assert_eq!(out[0], "/mnt/mac/usr-local/kiri-test-bind\t/bind\t");
+        assert_eq!(out[1], "/var/lib/kiri/volumes/ulvol/_data\t/vol\tcreate,copyup\tnone\t/mnt/mac/usr-local/kiri-test-vol\t1000\t");
+        assert_eq!(out[2], "/opt/kiri-preupgrade-vm-only-nonexistent\t/vmopt\t");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
