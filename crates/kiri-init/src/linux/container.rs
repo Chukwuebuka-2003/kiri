@@ -3239,10 +3239,12 @@ pub(super) fn apply_mount_labeled(
 /// available so post-mount cgroup hardening (`harden_cgroup_mounts_fd`) can
 /// inspect the placed mount directly without looking its path up again.
 fn bind_read_write(src: &CStr, target: &inroot::Found) -> io::Result<Option<OwnedFd>> {
-    if let Some(tree) = clone_mount_tree(src)
-        && attach_mount_tree(tree.as_fd(), target.fd.as_fd())
-    {
-        return Ok(Some(tree));
+    match clone_mount_tree(src) {
+        Ok(tree) => match attach_mount_tree(tree.as_fd(), target.fd.as_fd()) {
+            Ok(()) => return Ok(Some(tree)),
+            Err(errno) => log_unexpected_mount_descriptor_fallback("move_mount", errno),
+        },
+        Err(errno) => log_unexpected_mount_descriptor_fallback("open_tree", errno),
     }
     sys::mount(src, &target.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
     Ok(None)
@@ -3269,23 +3271,48 @@ fn bind_read_only(
     attr_set: u64,
     remount_flags: libc::c_ulong,
 ) -> io::Result<Option<OwnedFd>> {
-    if let Some(tree) = clone_mount_tree(src) {
-        let pre_hardened = sys::mount_setattr_fd(tree.as_fd(), attr_set).is_ok();
-        if attach_mount_tree(tree.as_fd(), target.fd.as_fd()) {
-            if !pre_hardened {
-                read_only_by_descriptor(tree.as_fd(), attr_set, remount_flags)?;
+    match clone_mount_tree(src) {
+        Ok(tree) => {
+            let pre_hardened = sys::mount_setattr_fd(tree.as_fd(), attr_set).is_ok();
+            match attach_mount_tree(tree.as_fd(), target.fd.as_fd()) {
+                Ok(()) => {
+                    if !pre_hardened {
+                        read_only_by_descriptor(tree.as_fd(), attr_set, remount_flags)?;
+                    }
+                    return Ok(Some(tree));
+                }
+                Err(errno) => log_unexpected_mount_descriptor_fallback("move_mount", errno),
             }
-            return Ok(Some(tree));
         }
+        Err(errno) => log_unexpected_mount_descriptor_fallback("open_tree", errno),
     }
     sys::mount(src, &target.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
     read_only_by_path(root, t, src, attr_set, remount_flags)?;
     Ok(None)
 }
 
+/// Whether `errno` from `open_tree`/`move_mount` is an expected reason to fall
+/// back to legacy `mount(2)` silently (pre-5.2 kernel, restricted seccomp or
+/// user namespace, unsupported filesystem, or file/dir type mismatch).
+fn mount_descriptor_fallback_expected(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENOSYS | libc::EPERM | libc::EACCES | libc::EOPNOTSUPP | libc::ENOTDIR | libc::EISDIR
+    )
+}
+
+/// Logs unexpected `open_tree`/`move_mount` failures to `kiri-init`'s stderr
+/// (before container stdio `dup2`) so host or LSM regressions are not masked
+/// silently behind the legacy path fallback.
+fn log_unexpected_mount_descriptor_fallback(op: &str, errno: i32) {
+    if !mount_descriptor_fallback_expected(errno) {
+        eprintln!("kiri-init: mount descriptor fallback ({op}): {}", io::Error::from_raw_os_error(errno));
+    }
+}
+
 /// Clones `src` recursively into a detached mount tree descriptor (`open_tree`,
-/// Linux 5.2+). Returns `None` if the kernel lacks or refuses `open_tree`.
-fn clone_mount_tree(src: &CStr) -> Option<OwnedFd> {
+/// Linux 5.2+). Returns `Err(errno)` if the kernel lacks or refuses `open_tree`.
+fn clone_mount_tree(src: &CStr) -> Result<OwnedFd, i32> {
     const OPEN_TREE_CLONE: libc::c_uint = 1;
     const AT_RECURSIVE: libc::c_uint = 0x8000;
     // SAFETY: a valid NUL-terminated path; returns a new fd or -1.
@@ -3297,12 +3324,16 @@ fn clone_mount_tree(src: &CStr) -> Option<OwnedFd> {
             OPEN_TREE_CLONE | AT_RECURSIVE | libc::O_CLOEXEC as libc::c_uint,
         )
     };
-    // SAFETY: a descriptor the kernel just returned, owned only here.
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    if fd >= 0 {
+        // SAFETY: a descriptor the kernel just returned, owned only here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    } else {
+        Err(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL))
+    }
 }
 
 /// Attaches a detached mount tree `tree` onto `target` with `move_mount(2)`.
-fn attach_mount_tree(tree: BorrowedFd<'_>, target: BorrowedFd<'_>) -> bool {
+fn attach_mount_tree(tree: BorrowedFd<'_>, target: BorrowedFd<'_>) -> Result<(), i32> {
     // Both ends are the descriptors themselves, with no path.
     const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x04;
     const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
@@ -3317,7 +3348,11 @@ fn attach_mount_tree(tree: BorrowedFd<'_>, target: BorrowedFd<'_>) -> bool {
             MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
         )
     };
-    ret == 0
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL))
+    }
 }
 
 /// Binds `src` on `target` as `mount(MS_BIND | MS_REC)` does, and gives a
@@ -3325,8 +3360,8 @@ fn attach_mount_tree(tree: BorrowedFd<'_>, target: BorrowedFd<'_>) -> bool {
 /// calls (before Linux 5.2) or refuses them; nothing is mounted then.
 #[cfg(test)]
 fn bind_by_descriptor(src: &CStr, target: BorrowedFd<'_>) -> Option<OwnedFd> {
-    let tree = clone_mount_tree(src)?;
-    attach_mount_tree(tree.as_fd(), target).then_some(tree)
+    let tree = clone_mount_tree(src).ok()?;
+    attach_mount_tree(tree.as_fd(), target).ok().map(|()| tree)
 }
 
 /// Makes the mount that `mount` names (and its submounts) read-only: that
@@ -7414,5 +7449,15 @@ mod tests {
                 std::fs::write(rw_path.join("rw-ok"), b"1").expect("rw bind stays writable");
             }
         });
+    }
+
+    #[test]
+    fn mount_descriptor_fallback_classifies_expected_vs_unexpected_errnos() {
+        for expected in [libc::ENOSYS, libc::EPERM, libc::EACCES, libc::EOPNOTSUPP, libc::ENOTDIR, libc::EISDIR] {
+            assert!(super::mount_descriptor_fallback_expected(expected), "errno {expected} should be expected");
+        }
+        for unexpected in [libc::EINVAL, libc::EBUSY, libc::EXDEV, libc::ENOENT, libc::ENOMEM] {
+            assert!(!super::mount_descriptor_fallback_expected(unexpected), "errno {unexpected} should be logged");
+        }
     }
 }

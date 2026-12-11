@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1348 follow-up: log unexpected `open_tree`/`move_mount` fallback errnos (unreleased)
+- Fixes: #1348 follow-up (no issue; `clone_mount_tree` and `attach_mount_tree` discarded kernel `errno` when falling back to legacy path-based `mount(2)`, which could hide unexpected `open_tree`/`move_mount` failures on Linux hosts or LSMs. Preserves `errno` via `Result<_, i32>` and logs unexpected fallback errnos to `kiri-init` stderr while keeping expected fallbacks like `ENOSYS`/`EPERM`/`EOPNOTSUPP`/`ENOTDIR` silent)
+- Caused: none known
+- Caused by: #1348
+- Check: `crates/kiri-init/src/linux/container.rs::mount_descriptor_fallback_classifies_expected_vs_unexpected_errnos`
+
 ### Security: read-only bind mounts are made read-only through their mount descriptor (unreleased)
 - Fixes: no issue (a read-only bind mount previously mounted read-write and then re-looked up its target path to remount it read-only; if another container wrote to a shared parent volume and swapped the path between the two steps, the remount could hit a decoy mount while leaving the new bind mount writable. `apply_mount_labeled` now clones the mount tree via `open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`, marks it read-only via `mount_setattr(AT_EMPTY_PATH | AT_RECURSIVE)` before attaching with `move_mount`, falls back to descriptor-based remounting when `mount_setattr` is unavailable, and verifies `(dev, ino)` and read-only state in the pre-5.2 path fallback; `harden_cgroup_mounts_fd` also operates on the mount descriptor directly)
 - Caused: none known
