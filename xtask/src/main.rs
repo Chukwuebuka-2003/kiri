@@ -926,7 +926,7 @@ fn fetch(cache: &Path, name: &str, url: &str) -> io::Result<PathBuf> {
         // Per process: two checkouts filling the shared cache at once each
         // write their own part, and the rename is atomic.
         let tmp = cache.join(format!("{name}.{}.part", std::process::id()));
-        run(Command::new("curl").args(["-fsSL", "--retry", "3", "-o"]).arg(&tmp).arg(url))?;
+        run(Command::new("curl").args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "-o"]).arg(&tmp).arg(url))?;
         fs::rename(&tmp, &path)?;
     }
     Ok(path)
