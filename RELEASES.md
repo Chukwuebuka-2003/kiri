@@ -30,7 +30,10 @@ maker's own build machines.
      tools, ext4 template superblock, and code signature, boots the packaged
      app in an isolated `/tmp` sandbox to run `tests/disk-grow.py`, and writes
      a JSON pass receipt), followed by Apple's notarisation (`xcrun notarytool`)
-   - Windows: `cargo xtask msi` (the installer, from `installer/windows`)
+   - Windows: `cargo xtask msi` (the installer, from `installer/windows`),
+     built on GitHub's own Windows runners by
+     `.github/workflows/release-windows.yml` in this repository and signed
+     there through SignPath (see "Where it runs")
    - Linux: `scripts/ci/linux-build.sh` (all `.deb` and `.rpm` packages),
      then `packaging/linux/test-host.sh`, which installs them on Ubuntu and
      Fedora and runs containers through them. A build that doesn't install
@@ -48,6 +51,14 @@ at versions and SHA-256s pinned in `packaging/`.
 On dedicated build machines that we control. They never run jobs from this
 public repository.
 
+The Windows installer is the exception. SignPath Foundation, which provides
+its signing certificate, signs only what GitHub's own machines built from
+this repository, so `.github/workflows/release-windows.yml` builds it here
+from the release tag and sends it to SignPath. Each release's signing is
+approved by a maintainer in SignPath, and the workflow holds no signing key:
+the key stays with SignPath. The private release repository then takes the
+signed installer from that run and uploads it with the Mac and Linux builds.
+
 ## Checking what you download
 
 - **Mac:** `Kiri.app` is signed with our Developer ID and notarized by Apple.
@@ -55,8 +66,9 @@ public repository.
   and `spctl -a -vv /Applications/Kiri.app`.
 - **Linux:** every release has `SHA256SUMS-linux` next to its packages.
   Check with `sha256sum -c --ignore-missing SHA256SUMS-linux`.
-- **Windows:** Authenticode signing is being set up. Until it's in place the
-  installer is unsigned, and Windows SmartScreen asks before running it.
+- **Windows:** Authenticode signing through SignPath Foundation is being set
+  up. Until it's in place the installer is unsigned, and Windows SmartScreen
+  asks before running it.
 - **Updates:** Kiri checks every update's SHA-256 against the release feed
   before installing it. On the Mac it also checks that the new app is signed
   by the same Developer ID team as the running one, not just signed by

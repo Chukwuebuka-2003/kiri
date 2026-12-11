@@ -1,0 +1,162 @@
+# Builds Kiri's Windows installer on GitHub's own machines from a version tag,
+# sends it to SignPath for Authenticode signing, and keeps the signed MSI and
+# its update feed as this run's artifact. The private release side then
+# downloads that artifact and uploads it to download.runkiri.com, as it does
+# today, so the upload token never comes to this public repository.
+#
+# Why here and not on Kiri's own build machines: SignPath's GitHub
+# integration, for open source projects, signs only when every job leading
+# to the signing request ran on GitHub-hosted runners, and it records this
+# repository and commit as the build's origin.
+#
+# Secrets and variables (Settings > Secrets and variables > Actions, ideally on
+# an environment named "signing" that only v* tags can use):
+#   secret   SIGNPATH_API_TOKEN        the API token of SignPath's CI user "CI builds"
+#   variable SIGNPATH_ORGANIZATION_ID  the Kiri [OSS] organization's id in SignPath
+#   variable SIGNPATH_SIGNING_POLICY   test-signing now; release-signing once the
+#                                      production certificate is in
+#
+# SignPath's side (the project "kiri", the artifact configuration
+# "windows-msi" and the signing policies) is set up in SignPath's web app; a
+# copy of the artifact configuration is kept in
+# .signpath/artifact-configurations/windows-msi.xml.
+name: Release (Windows, signed)
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      unsigned-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # As the private release repository does today: the version line in
+      # Cargo.toml from the tag, and nothing else.
+      - name: Version from the tag
+        id: version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?)$') { throw "not a release tag: $env:TAG" }
+          $v = $Matches[1]
+          $toml = Get-Content Cargo.toml -Raw
+          if ($toml -notmatch '(?m)^version = "0\.0\.0"$') { throw 'Cargo.toml has no version = "0.0.0" line' }
+          ($toml -replace '(?m)^version = "0\.0\.0"$', "version = `"$v`"") | Set-Content Cargo.toml -NoNewline
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      # cargo xtask windows builds the Linux half in WSL (the default distro,
+      # with Rust): scripts/windows-engine.sh and scripts/kiri-linux.sh.
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          additional-packages: build-essential curl python3-venv tzdata
+
+      - name: Rust in WSL
+        shell: wsl-bash {0}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          . "$HOME/.cargo/env"
+          rustup show
+
+      - name: WiX 5
+        shell: pwsh
+        run: |
+          dotnet tool install -g wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+
+      - name: Build the MSI
+        run: cargo xtask msi
+
+      # Unsigned: only SignPath sees this one. upload-artifact zips it, which
+      # is why the artifact configuration's root is <zip-file>.
+      - name: Upload the unsigned MSI for SignPath
+        id: unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kiri-windows-unsigned
+          path: target/Kiri-*-x86_64.msi
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the update feed entry
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kiri-windows-feed
+          path: target/latest-windows-x86_64.json
+          if-no-files-found: error
+          retention-days: 3
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: signing
+    # A release-signing request waits for an approver in SignPath; the job
+    # waits with it, up to GitHub's 6 hour limit.
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read # SignPath's action reads this run's jobs and downloads the artifact
+    steps:
+      - name: Sign with SignPath
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: kiri
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY }}
+          artifact-configuration-slug: windows-msi
+          github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 21000
+          output-artifact-directory: signed
+          parameters: |
+            version: "${{ needs.build.outputs.version }}"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kiri-windows-feed
+          path: feed
+
+      # cargo xtask msi wrote the feed with the unsigned MSI's SHA-256 and size.
+      # Signing changes both, and kiri-win refuses an update whose hash doesn't
+      # match the feed, so they are taken again from the signed file.
+      - name: Feed entry for the signed MSI
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          msi="signed/Kiri-${VERSION}-x86_64.msi"
+          test -f "$msi"
+          sum=$(sha256sum "$msi" | cut -d' ' -f1)
+          size=$(stat -c %s "$msi")
+          jq --arg sum "$sum" --argjson size "$size" '.sha256 = $sum | .size = $size' \
+            feed/latest-windows-x86_64.json > signed/latest-windows-x86_64.json
+          cat signed/latest-windows-x86_64.json
+
+      # What the private release side downloads and uploads.
+      - name: Keep the signed MSI and its feed entry
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kiri-windows-signed-${{ needs.build.outputs.version }}
+          path: signed/
+          if-no-files-found: error
+          retention-days: 30

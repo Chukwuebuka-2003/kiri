@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Kiri's Windows release, as set up in SignPath (project "kiri", artifact
+  configuration "windows-msi"). SignPath reads its own copy, not this file:
+  change both together. .github/workflows/release-windows.yml uses it.
+
+  What it signs:
+    1. kiri-win.exe inside the MSI (the app Windows runs and the updater checks), then
+    2. the MSI itself (the signature the updater pins to kiri-win.exe's).
+
+  What it leaves alone on purpose:
+    - bin\kiri.exe, kiri.ps1, setup-tools.ps1, kiri-admin.ps1: kiri-win.exe carries
+      their SHA-256s (cargo xtask windows), so signing them inside the MSI after the
+      build would make setup refuse them. Signing them needs a second signing pass
+      before kiri-win.exe is built.
+    - docker.exe, docker-compose.exe, docker-buildx.exe: upstream binaries, which
+      SignPath Foundation's terms say must not be signed under Kiri's subscription.
+    - kiri, kiri-init, kiri-linux.tar.gz: Linux files, nothing to Authenticode-sign.
+
+  The GitHub action uploads with actions/upload-artifact, which zips, so the root
+  is <zip-file>. product-name and product-version are the metadata restrictions
+  SignPath Foundation requires; kiri-win.exe's version resource
+  (crates/kiri-win/build.rs) sets ProductName "Kiri" and ProductVersion to the
+  Cargo version, which the workflow passes as the "version" parameter.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <msi-file path="Kiri-${version}-x86_64.msi">
+      <pe-file path="**/kiri-win.exe" product-name="Kiri" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>
