@@ -1321,9 +1321,11 @@ fn import(req: &Request, engine: &Engine, stdin: &mut dyn io::Read) -> Result<St
     if !tar_header(&block) {
         return Err(Error::BadRequest("the archive isn't a tar archive (plain, gzip or zstd)".into()));
     }
-    // An uncompressed layer: its digest is its diff id.
+    // An uncompressed layer: its digest is its diff id. Cap total decompressed
+    // bytes so a gzip/zstd bomb cannot fill the store disk.
     let mut layer = engine.store.ingest()?;
-    io::copy(&mut io::Cursor::new(block).chain(tar), &mut layer).map_err(|e| upload_error(gzip, e))?;
+    copy_bounded(&mut io::Cursor::new(block).chain(tar), &mut layer, kiri_proto::MAX_IMAGE_UNPACK_BYTES)
+        .map_err(|e| upload_error(gzip, e))?;
     let (digest, size, layer_pin) = layer.finish_pinned()?;
     cfg["rootfs"]["diff_ids"] = json!([digest]);
     let bytes = match serde_json::to_vec(&cfg) {
@@ -5902,6 +5904,34 @@ impl<R: io::BufRead> io::Read for ZstdFrames<R> {
             }
             self.frame = Some(ruzstd::decoding::StreamingDecoder::new(source).map_err(|e| damaged(e.to_string()))?);
         }
+    }
+}
+
+/// Copies at most `limit` bytes from `reader` into `writer`, failing before
+/// writing byte `limit + 1` so compressed upload bombs cannot fill disk.
+fn copy_bounded(mut reader: impl io::Read, mut writer: impl io::Write, limit: u64) -> io::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let remaining = limit.saturating_sub(copied);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return if reader.read(&mut probe)? == 0 {
+                Ok(copied)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("archive exceeds the {limit}-byte limit"),
+                ))
+            };
+        }
+        let cap = (buf.len() as u64).min(remaining) as usize;
+        let n = reader.read(&mut buf[..cap])?;
+        if n == 0 {
+            return Ok(copied);
+        }
+        writer.write_all(&buf[..n])?;
+        copied += n as u64;
     }
 }
 
@@ -12171,5 +12201,23 @@ mod ps_port_filter_tests {
         assert_eq!(out[2], "/opt/kiri-preupgrade-vm-only-nonexistent\t/vmopt\t");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_bounded_refuses_gzip_bomb_at_limit() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(&vec![0u8; 256 * 1024]).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let mut sink = Vec::new();
+        let err = super::copy_bounded(flate2::read::MultiGzDecoder::new(std::io::Cursor::new(&compressed)), &mut sink, 32 * 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(sink.len() <= 32 * 1024, "must never write past the 32 KiB limit, wrote {}", sink.len());
+
+        let mut exact = Vec::new();
+        let n = super::copy_bounded(std::io::Cursor::new(vec![1u8; 32 * 1024]), &mut exact, 32 * 1024).unwrap();
+        assert_eq!(n, 32 * 1024);
+        assert_eq!(exact.len(), 32 * 1024);
     }
 }

@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### Security: cap `docker load` and `docker import` archive streams against zip bombs (unreleased)
+- Fixes: #1232 (classic `docker load` entries streamed to disk with no per-entry, cumulative-stream, or entry-count cap, and `docker import` decompressed gzip/zstd uploads into the store unbounded, allowing a small compressed zip bomb or multi-entry tar bomb to fill disk or exhaust memory. Adds per-entry header checks, cumulative declared-size checks, a `BoundedReader` capping total decompressed archive bytes at `MAX_IMAGE_UNPACK_BYTES` (64 GiB), a 16,384 entry-count cap in `crates/kiri-image/src/archive.rs`, and `copy_bounded` in `crates/kiri/src/daemon/api.rs` for `docker import`, cleaning up any partially ingested blobs and temp files on rejection)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-image/src/archive.rs::an_entry_larger_than_the_image_ceiling_is_refused`, `crates/kiri-image/src/archive.rs::load_refuses_multi_entry_cumulative_bomb_and_cleans_up`, `crates/kiri-image/src/archive.rs::load_refuses_gzip_zip_bomb_and_cleans_up`, `crates/kiri-image/src/archive.rs::load_refuses_entry_count_flood_and_cleans_up`, `crates/kiri/src/daemon/api.rs::copy_bounded_refuses_gzip_bomb_at_limit`
+
 ### #365 macOS bind mounts: allow sharing `/opt` and `/usr/local` (unreleased)
 - Fixes: #365 (folders under `/opt` and `/usr/local` on macOS were outside `MAC_SHARES` and `mac_share_dirs()`, so bind-mounting them mapped to empty VM folders instead of the Mac's files. Adds `/opt` and `/usr/local` to `MAC_SHARES`, shares them in `mac_share_dirs()` when present on the Mac with `/usr/local` exposed under single-component share name `usr-local` so `/usr` itself is never shared, wires `mac_guest_path`/`mac_host_path` through bind translation and FSEvents watching, and allows `/mnt/mac/opt` and `/mnt/mac/usr-local` in `kiri-init`'s `check_vm_mount_source_for`)
 - Caused: none known

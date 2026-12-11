@@ -13,12 +13,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::diffid::MAX_IMAGE_UNPACK_BYTES;
 use crate::reference::Reference;
 use crate::registry::Platform;
 use crate::store::{Image, Layer, RunConfig, Store};
 
 /// Largest JSON file kept in memory while reading an archive.
 const MAX_JSON: u64 = 4 << 20;
+/// Maximum number of tar entries allowed in a single image archive.
+/// Image archives carry manifests, configs, and layer blobs (not individual
+/// files inside layers), so real archives stay orders of magnitude below this.
+const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 /// Maximum recursion depth and total descriptors walked in an OCI index tree.
 const MAX_OCI_DEPTH: usize = 8;
 const MAX_OCI_STEPS: usize = 1024;
@@ -36,7 +41,17 @@ pub fn load_with_platform(store: &Store, archive: impl Read, platform: Option<&P
 
 /// As [`load`], filtering a multi-platform OCI index to `platforms` when non-empty.
 pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform]) -> io::Result<Vec<Image>> {
-    let mut tar = tar::Archive::new(archive);
+    load_platforms_capped(store, archive, platforms, MAX_IMAGE_UNPACK_BYTES, MAX_ARCHIVE_ENTRIES)
+}
+
+fn load_platforms_capped(
+    store: &Store,
+    archive: impl Read,
+    platforms: &[Platform],
+    max_archive_bytes: u64,
+    max_entries: usize,
+) -> io::Result<Vec<Image>> {
+    let mut tar = tar::Archive::new(BoundedReader::new(archive, max_archive_bytes));
     // Archive path → blob digest and size, for every regular file.
     let mut files: HashMap<String, (String, u64)> = HashMap::new();
     let mut manifest: Option<Vec<u8>> = None;
@@ -46,13 +61,27 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
     let existed = |d: &str| before.iter().any(|i| i.referenced_digests().any(|r| r == d));
     let mut ingested: Vec<String> = Vec::new();
     let mut pins = Vec::new();
+    let mut entry_count = 0usize;
+    let mut declared_total = 0u64;
     let read = (|| -> io::Result<Vec<Image>> {
         for entry in tar.entries()? {
             let mut entry = entry?;
+            entry_count += 1;
+            if entry_count > max_entries {
+                return Err(invalid(format!("archive has more than {max_entries} entries")));
+            }
             if !entry.header().entry_type().is_file() {
                 continue;
             }
             let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
+            let declared = entry.header().size()?;
+            // Refuse an oversized single entry or a multi-entry cumulative bomb
+            // on the header before writing bytes to disk.
+            entry_size_ok(&path, declared, max_archive_bytes)?;
+            declared_total = declared_total
+                .checked_add(declared)
+                .filter(|&sum| sum <= max_archive_bytes)
+                .ok_or_else(|| invalid(format!("archive entries exceed the {max_archive_bytes}-byte limit")))?;
             if path == "manifest.json" || path == "index.json" || path == "oci-layout" {
                 let mut buf = Vec::new();
                 (&mut entry).take(MAX_JSON + 1).read_to_end(&mut buf)?;
@@ -130,6 +159,50 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Refuses an archive entry whose header declares more than `limit` bytes
+/// before copying its body to disk.
+fn entry_size_ok(path: &str, declared: u64, limit: u64) -> io::Result<()> {
+    if declared > limit {
+        return Err(invalid(format!("{path} is {declared} bytes; one archive entry may be at most {limit}")));
+    }
+    Ok(())
+}
+
+/// Caps total bytes read from an archive stream (stopping gzip/zstd zip bombs,
+/// PAX metadata floods, and multi-entry tar bombs before filling disk).
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self { inner, read: 0, limit }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return if self.inner.read(&mut probe)? == 0 {
+                Ok(0)
+            } else {
+                Err(invalid(format!("archive exceeds the {}-byte limit", self.limit)))
+            };
+        }
+        let cap = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.read += n as u64;
+        Ok(n)
+    }
 }
 
 fn lookup(files: &HashMap<String, (String, u64)>, path: &str) -> io::Result<(String, u64)> {
@@ -676,6 +749,99 @@ pub fn from_config(name: String, config_digest: &str, config: &Value, layers: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Single-entry boundary check: exactly MAX_IMAGE_UNPACK_BYTES is accepted
+    /// and one byte over is refused.
+    #[test]
+    fn an_entry_larger_than_the_image_ceiling_is_refused() {
+        assert!(entry_size_ok("layer.tar", MAX_IMAGE_UNPACK_BYTES, MAX_IMAGE_UNPACK_BYTES).is_ok());
+        assert!(entry_size_ok("layer.tar", MAX_IMAGE_UNPACK_BYTES + 1, MAX_IMAGE_UNPACK_BYTES).is_err());
+    }
+
+    fn count_files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map(|it| it.filter_map(Result::ok).count()).unwrap_or(0)
+    }
+
+    fn tar_with_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tb = tar::Builder::new(Vec::new());
+        for (name, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append_data(&mut h, name, *data).unwrap();
+        }
+        tb.into_inner().unwrap()
+    }
+
+    #[test]
+    fn load_refuses_multi_entry_cumulative_bomb_and_cleans_up() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        // 4 entries of 20 KiB each: every entry fits under a 64 KiB cap alone,
+        // but their cumulative size (80 KiB) exceeds the 64 KiB cap.
+        let chunk = vec![0x41u8; 20 * 1024];
+        let raw = tar_with_entries(&[("a.tar", &chunk), ("b.tar", &chunk), ("c.tar", &chunk), ("d.tar", &chunk)]);
+        let err = load_platforms_capped(&store, io::Cursor::new(&raw), &[], 64 * 1024, MAX_ARCHIVE_ENTRIES).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("limit"), "{err}");
+        assert_eq!(count_files(&dir.join("blobs/sha256")), 0, "ingested blobs must be cleaned up on rejection");
+        assert_eq!(count_files(&dir.join("tmp")), 0, "temp ingest files must be cleaned up on rejection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_refuses_gzip_zip_bomb_and_cleans_up() {
+        use flate2::Compression;
+        use flate2::read::MultiGzDecoder;
+        use flate2::write::GzEncoder;
+
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        // A 512 KiB zero-filled tar compresses to ~1 KiB of gzip.
+        let big = vec![0u8; 256 * 1024];
+        let raw = tar_with_entries(&[("bomb1.tar", &big), ("bomb2.tar", &big)]);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(&raw).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert!(compressed.len() < 4096, "expected high compression ratio, got {} bytes", compressed.len());
+
+        let err = load_platforms_capped(&store, MultiGzDecoder::new(io::Cursor::new(&compressed)), &[], 64 * 1024, MAX_ARCHIVE_ENTRIES).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("limit") || err.to_string().contains("at most"), "{err}");
+        assert_eq!(count_files(&dir.join("blobs/sha256")), 0, "gzip bomb must leave no blobs");
+        assert_eq!(count_files(&dir.join("tmp")), 0, "gzip bomb must leave no temp files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_refuses_entry_count_flood_and_cleans_up() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let names: Vec<String> = (0..40).map(|i| format!("f{i}.bin")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), b"x".as_slice())).collect();
+        let raw = tar_with_entries(&entries);
+        let err = load_platforms_capped(&store, io::Cursor::new(&raw), &[], 1024 * 1024, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("more than 16 entries"), "{err}");
+        assert_eq!(count_files(&dir.join("blobs/sha256")), 0, "entry flood must leave no blobs");
+        assert_eq!(count_files(&dir.join("tmp")), 0, "entry flood must leave no temp files");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_reader_allows_exact_limit_and_refuses_one_byte_over() {
+        let mut ok_reader = BoundedReader::new(io::Cursor::new(vec![7u8; 1024]), 1024);
+        let mut out = Vec::new();
+        ok_reader.read_to_end(&mut out).unwrap();
+        assert_eq!(out.len(), 1024);
+
+        let mut bad_reader = BoundedReader::new(io::Cursor::new(vec![7u8; 1025]), 1024);
+        let mut out = Vec::new();
+        let err = bad_reader.read_to_end(&mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(out.len() <= 1024, "must never read past the byte limit");
+    }
 
     fn scratch() -> std::path::PathBuf {
         // Tests run in parallel: each gets its own directory.

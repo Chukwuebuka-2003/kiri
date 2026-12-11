@@ -3,6 +3,11 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri-image/src/archive.rs::an_entry_larger_than_the_image_ceiling_is_refused	#1232	docker load allowed a single tar entry larger than MAX_IMAGE_UNPACK_BYTES to stream to disk unbounded
+crates/kiri-image/src/archive.rs::load_refuses_multi_entry_cumulative_bomb_and_cleans_up	#1232	docker load allowed multiple entries below the per-entry cap to exceed MAX_IMAGE_UNPACK_BYTES cumulatively
+crates/kiri-image/src/archive.rs::load_refuses_gzip_zip_bomb_and_cleans_up	#1232	docker load decompressed gzip/zstd zip bombs past MAX_IMAGE_UNPACK_BYTES without aborting or cleaning up ingested blobs
+crates/kiri-image/src/archive.rs::load_refuses_entry_count_flood_and_cleans_up	#1232	docker load allowed unbounded tar entry counts to grow the files map and ingest temp files without limit
+crates/kiri/src/daemon/api.rs::copy_bounded_refuses_gzip_bomb_at_limit	#1232	docker import decompressed gzip/zstd uploads into the blob store with no byte ceiling
 crates/kiri/src/guest.rs::the_share_is_the_macs_folders_not_the_disk	#365	mac_share_dirs and mac_guest_path/mac_host_path omitted /opt and /usr/local so bind mounts under those Mac paths mapped to empty VM folders
 crates/kiri/src/daemon/api.rs::mac_shares_and_vm_paths	#365	MAC_SHARES excluded /opt and /usr/local while keeping /usr and other VM paths unshared
 crates/kiri/src/daemon/api.rs::revalidate_preserves_usr_local_share_path_and_preupgrade_vm_opt	#365	revalidate_and_refresh_mounts rewrote /usr/local binds and bind volumes to /mnt/mac/usr/local instead of /mnt/mac/usr-local and silently repointed pre-upgrade VM-local /opt mounts
