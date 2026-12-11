@@ -3,7 +3,7 @@
 
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -176,6 +176,26 @@ pub fn mount_setattr_recursive(target: &CStr, attr_set: u64) -> io::Result<()> {
         )
     };
     check(ret as _, &format!("mount_setattr {}", target.to_string_lossy())).map(drop)
+}
+
+/// Recursively sets `attr_set` mount attributes on the mount referenced by
+/// `fd` and every mount beneath it via `mount_setattr(2)` using
+/// `AT_EMPTY_PATH | AT_RECURSIVE` (no path lookup).
+pub fn mount_setattr_fd(fd: BorrowedFd<'_>, attr_set: u64) -> io::Result<()> {
+    let attr = MountAttr { attr_set, ..Default::default() };
+    // SAFETY: `fd` is a valid open descriptor, `c""` is NUL-terminated, and
+    // `attr` is a valid `mount_attr` struct of the passed size.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            (libc::AT_EMPTY_PATH | libc::AT_RECURSIVE) as libc::c_uint,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    check(ret as _, "mount_setattr fd").map(drop)
 }
 
 /// Whether `statfs(2)` reports `ZFS_SUPER_MAGIC` on `path`.

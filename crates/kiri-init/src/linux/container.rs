@@ -3064,9 +3064,14 @@ fn remount_ro_recursive(target: &CStr, attr_set: u64, remount_flags: libc::c_ulo
     for entry in &subs {
         if entry.mount_point == real {
             remounted_target = true;
+            // Remount the root target via `target` itself (which may be a
+            // `/proc/self/fd/N` descriptor) so a decoy stacked at `real` is
+            // never hit by path.
+            remount_single(target, remount_flags, Some(&entry.options))?;
+        } else {
+            let mp = sys::cstr(&entry.mount_point)?;
+            remount_single(&mp, remount_flags, Some(&entry.options))?;
         }
-        let mp = sys::cstr(&entry.mount_point)?;
-        remount_single(&mp, remount_flags, Some(&entry.options))?;
     }
     if !remounted_target {
         remount_single(target, remount_flags, None)?;
@@ -3078,10 +3083,20 @@ fn remount_ro_recursive(target: &CStr, attr_set: u64, remount_flags: libc::c_ulo
 /// in an unprivileged container is strictly read-only (`nosuid,nodev,noexec,ro`).
 fn harden_cgroup_mounts(root: BorrowedFd<'_>, t: &Path) -> io::Result<()> {
     let at = inroot::open(root, t, Last::Exists)?;
-    let proc_path = at.proc_path();
+    harden_cgroup_mounts_proc(&at.proc_path())
+}
+
+/// Same as `harden_cgroup_mounts`, operating directly on an already-opened
+/// mount descriptor so the target path is not looked up again.
+fn harden_cgroup_mounts_fd(mount: BorrowedFd<'_>) -> io::Result<()> {
+    let proc_path = CString::new(format!("/proc/self/fd/{}", mount.as_raw_fd())).expect("no NUL");
+    harden_cgroup_mounts_proc(&proc_path)
+}
+
+fn harden_cgroup_mounts_proc(proc_path: &CStr) -> io::Result<()> {
     let proc_p = Path::new(std::ffi::OsStr::from_bytes(proc_path.to_bytes()));
     if sys::is_cgroup(proc_p) {
-        remount_ro_recursive(&proc_path, CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)?;
+        remount_ro_recursive(proc_path, CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)?;
     }
     let real = fs::read_link(proc_p)?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
@@ -3196,27 +3211,168 @@ pub(super) fn apply_mount_labeled(
     };
     let staged_path = staged.as_ref().map(|fd| CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))).transpose()?;
     let mount_src = staged_path.as_ref().unwrap_or(src);
-    sys::mount(mount_src, &target, c"none", libc::MS_BIND | libc::MS_REC, None)?;
     let check_src = match &staged_path {
         Some(p) => Path::new(std::ffi::OsStr::from_bytes(p.to_bytes())),
         None => src_path,
     };
     let cgroup_src = !privileged && is_cgroup_source(check_src);
-    if m.ro || cgroup_src {
-        // The descriptor is the directory under the new mount; look again
-        // to reach the mount itself.
-        let at = inroot::open(root, t, Last::Exists)?;
+    let placed = if m.ro || cgroup_src {
         let (attrs, flags) = if cgroup_src {
             (CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)
         } else {
             (sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY)
         };
-        remount_ro_recursive(&at.proc_path(), attrs, flags)?;
-    }
+        bind_read_only(root, t, mount_src, &at, attrs, flags)?
+    } else {
+        bind_read_write(mount_src, &at)?
+    };
     if !privileged {
-        harden_cgroup_mounts(root, t)?;
+        match placed.as_ref() {
+            Some(fd) => harden_cgroup_mounts_fd(fd.as_fd())?,
+            None => harden_cgroup_mounts(root, t)?,
+        }
     }
     Ok(())
+}
+
+/// Binds `src` on `target` read-write via `open_tree` + `move_mount` when
+/// available so post-mount cgroup hardening (`harden_cgroup_mounts_fd`) can
+/// inspect the placed mount directly without looking its path up again.
+fn bind_read_write(src: &CStr, target: &inroot::Found) -> io::Result<Option<OwnedFd>> {
+    if let Some(tree) = clone_mount_tree(src)
+        && attach_mount_tree(tree.as_fd(), target.fd.as_fd())
+    {
+        return Ok(Some(tree));
+    }
+    sys::mount(src, &target.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
+    Ok(None)
+}
+
+/// Binds `src` on `target` (the path `t` inside `root`), read-only (with
+/// `attr_set` / `remount_flags` applied recursively to submounts).
+///
+/// A bind mount normally becomes read-only in a second step, and that step has
+/// to reach the mount just made. Its path cannot be relied on for that: a
+/// folder above it can be in a volume that another container writes to, which
+/// can put something else at the name between the two steps. So the mount is
+/// cloned into a descriptor of its own (`open_tree`), marked read-only via
+/// `mount_setattr` before it is even attached when the kernel supports it
+/// (Linux 5.12+), and attached with `move_mount`. When `mount_setattr` is
+/// unavailable on a 5.2+ kernel, it is attached and remounted through the
+/// mount descriptor itself. Only when `open_tree`/`move_mount` are refused
+/// does it fall back to path lookup with source-identity verification.
+fn bind_read_only(
+    root: BorrowedFd<'_>,
+    t: &Path,
+    src: &CStr,
+    target: &inroot::Found,
+    attr_set: u64,
+    remount_flags: libc::c_ulong,
+) -> io::Result<Option<OwnedFd>> {
+    if let Some(tree) = clone_mount_tree(src) {
+        let pre_hardened = sys::mount_setattr_fd(tree.as_fd(), attr_set).is_ok();
+        if attach_mount_tree(tree.as_fd(), target.fd.as_fd()) {
+            if !pre_hardened {
+                read_only_by_descriptor(tree.as_fd(), attr_set, remount_flags)?;
+            }
+            return Ok(Some(tree));
+        }
+    }
+    sys::mount(src, &target.proc_path(), c"none", libc::MS_BIND | libc::MS_REC, None)?;
+    read_only_by_path(root, t, src, attr_set, remount_flags)?;
+    Ok(None)
+}
+
+/// Clones `src` recursively into a detached mount tree descriptor (`open_tree`,
+/// Linux 5.2+). Returns `None` if the kernel lacks or refuses `open_tree`.
+fn clone_mount_tree(src: &CStr) -> Option<OwnedFd> {
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    const AT_RECURSIVE: libc::c_uint = 0x8000;
+    // SAFETY: a valid NUL-terminated path; returns a new fd or -1.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            OPEN_TREE_CLONE | AT_RECURSIVE | libc::O_CLOEXEC as libc::c_uint,
+        )
+    };
+    // SAFETY: a descriptor the kernel just returned, owned only here.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Attaches a detached mount tree `tree` onto `target` with `move_mount(2)`.
+fn attach_mount_tree(tree: BorrowedFd<'_>, target: BorrowedFd<'_>) -> bool {
+    // Both ends are the descriptors themselves, with no path.
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x04;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x40;
+    // SAFETY: valid descriptors and valid NUL-terminated (empty) paths.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            target.as_raw_fd(),
+            c"".as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        )
+    };
+    ret == 0
+}
+
+/// Binds `src` on `target` as `mount(MS_BIND | MS_REC)` does, and gives a
+/// descriptor of the new mount. None where the kernel does not have the
+/// calls (before Linux 5.2) or refuses them; nothing is mounted then.
+#[cfg(test)]
+fn bind_by_descriptor(src: &CStr, target: BorrowedFd<'_>) -> Option<OwnedFd> {
+    let tree = clone_mount_tree(src)?;
+    attach_mount_tree(tree.as_fd(), target).then_some(tree)
+}
+
+/// Makes the mount that `mount` names (and its submounts) read-only: that
+/// mount, whatever its path leads to by now.
+fn read_only_by_descriptor(mount: BorrowedFd<'_>, attr_set: u64, remount_flags: libc::c_ulong) -> io::Result<()> {
+    if sys::mount_setattr_fd(mount, attr_set).is_ok() {
+        return Ok(());
+    }
+    let path = CString::new(format!("/proc/self/fd/{}", mount.as_raw_fd())).expect("no NUL");
+    remount_ro_recursive(&path, attr_set, remount_flags)
+}
+
+/// Fallback when `open_tree`/`move_mount` are unavailable or refused: the
+/// mount is reached by looking its path up again, and the start fails unless
+/// that reaches a mount of `src` that can be the one just made. One that is
+/// read-only already, when `src` is not, is another mount.
+fn read_only_by_path(
+    root: BorrowedFd<'_>,
+    t: &Path,
+    src: &CStr,
+    attr_set: u64,
+    remount_flags: libc::c_ulong,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let moved = || io::Error::other("its mount point changed while it was being made read-only");
+    let at = inroot::open(root, t, Last::Exists)?;
+    let found = fs::metadata(Path::new(std::ffi::OsStr::from_bytes(at.proc_path().to_bytes())))?;
+    let wanted = fs::metadata(Path::new(std::ffi::OsStr::from_bytes(src.to_bytes())))?;
+    if (found.dev(), found.ino()) != (wanted.dev(), wanted.ino()) {
+        return Err(moved());
+    }
+    if takes_no_writes(&at.proc_path())? && !takes_no_writes(src)? {
+        return Err(moved());
+    }
+    remount_ro_recursive(&at.proc_path(), attr_set, remount_flags)
+}
+
+/// Whether `path` is on a read-only mount or a read-only file system.
+fn takes_no_writes(path: &CStr) -> io::Result<bool> {
+    // SAFETY: statvfs is plain data (all-zero is valid), filled from a valid
+    // NUL-terminated path.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        sys::check(libc::statvfs(path.as_ptr(), &mut st) as _, "statvfs")?;
+        Ok(st.f_flag & libc::ST_RDONLY != 0)
+    }
 }
 
 /// The xattr on a folder Kiri made in the container's layer to mount on.
@@ -6885,5 +7041,378 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn with_mounts(tag: &str, test: impl FnOnce(&std::path::Path, std::os::fd::BorrowedFd<'_>, &std::ffi::CStr) + Send + 'static) {
+        use std::os::fd::AsFd;
+        // SAFETY: a plain getter.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to mount");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("kiri-ro-bind-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root")).unwrap();
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/file"), b"kept").unwrap();
+        let scratch = base.clone();
+        let ran = std::thread::spawn(move || {
+            // SAFETY: a new mount namespace for this thread alone, and
+            // nothing mounted in it reaches the one it was copied from.
+            unsafe {
+                assert_eq!(libc::unshare(libc::CLONE_NEWNS), 0, "unshare");
+                assert_eq!(
+                    libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()),
+                    0,
+                    "private"
+                );
+            }
+            let root = super::inroot::open_root(&scratch.join("root")).unwrap();
+            let src = super::sys::cstr(scratch.join("src")).unwrap();
+            test(&scratch, root.as_fd(), &src);
+        })
+        .join();
+        // The namespace and its mounts went with the thread.
+        let _ = std::fs::remove_dir_all(&base);
+        if let Err(panic) = ran {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Linux 5.2 or later, which has `open_tree` and `move_mount`.
+    fn has_mount_descriptors() -> bool {
+        // SAFETY: uname fills a zeroed utsname; its release is NUL-terminated.
+        let release = unsafe {
+            let mut u: libc::utsname = std::mem::zeroed();
+            libc::uname(&mut u);
+            std::ffi::CStr::from_ptr(u.release.as_ptr()).to_string_lossy().into_owned()
+        };
+        let mut parts = release.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (5, 2)
+    }
+
+    fn refuses_writes(dir: &std::path::Path) -> bool {
+        std::fs::write(dir.join("new"), b"x").is_err_and(|e| e.raw_os_error() == Some(libc::EROFS))
+    }
+
+    fn bind_dir(src: &std::ffi::CStr, to: std::path::PathBuf) {
+        std::fs::create_dir_all(&to).unwrap();
+        super::sys::mount(src, &super::sys::cstr(to).unwrap(), c"none", libc::MS_BIND | libc::MS_REC, None).unwrap();
+    }
+
+    /// The folder above the mount point `root/data/in` is replaced by
+    /// `root/other`, as a container writing the volume it is in can do.
+    fn swap_the_folder_above(base: &std::path::Path) {
+        std::fs::rename(base.join("root/data"), base.join("root/away")).unwrap();
+        std::fs::rename(base.join("root/other"), base.join("root/data")).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_bind_cannot_be_written_and_its_source_still_can() {
+        use std::os::fd::AsRawFd;
+        use std::path::Path;
+        with_mounts("plain", |base, root, src| {
+            let t = Path::new("data/in");
+            let at = super::inroot::open(root, t, super::Last::Dir).unwrap();
+            super::bind_read_only(root, t, src, &at, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            let mounted = base.join("root/data/in");
+            assert_eq!(std::fs::read(mounted.join("file")).unwrap(), b"kept");
+            assert!(refuses_writes(&mounted), "the mount takes no writes");
+            std::fs::write(base.join("src/new"), b"x").expect("the source is as writable as before");
+
+            // A single file, as /etc/hosts is mounted.
+            let t = Path::new("etc/conf");
+            let file = super::sys::cstr(base.join("src/file")).unwrap();
+            let at = super::inroot::open(root, t, super::Last::File).unwrap();
+            super::bind_read_only(root, t, &file, &at, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            let err = std::fs::OpenOptions::new().write(true).open(base.join("root/etc/conf")).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+            assert_eq!(std::fs::read(base.join("root/etc/conf")).unwrap(), b"kept");
+
+            // A staged `/proc/self/fd/N` source (as volume subpaths and build stages use).
+            let staged_fd = super::open_at(libc::AT_FDCWD, src, libc::O_RDONLY | libc::O_DIRECTORY).unwrap();
+            let staged_src = std::ffi::CString::new(format!("/proc/self/fd/{}", staged_fd.as_raw_fd())).unwrap();
+            let t = Path::new("staged/in");
+            let at = super::inroot::open(root, t, super::Last::Dir).unwrap();
+            super::bind_read_only(root, t, &staged_src, &at, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            assert_eq!(std::fs::read(base.join("root/staged/in/file")).unwrap(), b"kept");
+            assert!(refuses_writes(&base.join("root/staged/in")), "staged ro bind takes no writes");
+
+            // A file onto a folder fails as it always did.
+            let t = Path::new("a-folder");
+            let at = super::inroot::open(root, t, super::Last::Dir).unwrap();
+            let err = super::bind_read_only(root, t, &file, &at, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap_err();
+            assert!(err.to_string().starts_with("mount /proc/self/fd/") && err.to_string().contains("Not a directory"), "{err}");
+        });
+    }
+
+    /// A mount inside the source comes along and is also made read-only
+    /// recursively, while the original source submount stays writable.
+    #[test]
+    fn a_read_only_bind_makes_nested_submounts_read_only_recursively() {
+        use std::path::Path;
+        with_mounts("inside", |base, root, src| {
+            std::fs::create_dir_all(base.join("src/inner")).unwrap();
+            super::sys::mount(c"tmpfs", &super::sys::cstr(base.join("src/inner")).unwrap(), c"tmpfs", 0, None).unwrap();
+            std::fs::write(base.join("src/inner/there"), b"inside").unwrap();
+            let t = Path::new("data/in");
+            let at = super::inroot::open(root, t, super::Last::Dir).unwrap();
+            super::bind_read_only(root, t, src, &at, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            assert!(refuses_writes(&base.join("root/data/in")));
+            assert_eq!(std::fs::read(base.join("root/data/in/inner/there")).unwrap(), b"inside", "the mount inside came along");
+            assert!(refuses_writes(&base.join("root/data/in/inner")), "nested submount is also read-only");
+            std::fs::write(base.join("src/inner/src-new"), b"x").expect("original source submount stays writable");
+        });
+    }
+
+    /// Cgroup-style mount flags (`ro,nosuid,nodev,noexec`) are applied on the
+    /// mounted descriptor itself.
+    #[test]
+    fn bind_read_only_applies_cgroup_hardening_flags() {
+        use std::path::Path;
+        with_mounts("cgflags", |base, root, src| {
+            let t = Path::new("cg/in");
+            let at = super::inroot::open(root, t, super::Last::Dir).unwrap();
+            super::bind_read_only(root, t, src, &at, super::CGROUP_RO_ATTRS, super::CGROUP_RO_FLAGS).unwrap();
+            let mounted = super::sys::cstr(base.join("root/cg/in")).unwrap();
+            // SAFETY: statvfs fills a zeroed struct from a valid NUL-terminated path.
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::statvfs(mounted.as_ptr(), &mut st) }, 0);
+            let want = libc::ST_RDONLY | libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC;
+            assert_eq!(st.f_flag & want, want, "expected ro,nosuid,nodev,noexec, got {:#x}", st.f_flag);
+        });
+    }
+
+    /// Another mount is put at the mount's path after the mount is made and
+    /// before it is made read-only. The mount that was made (and its nested
+    /// submount) becomes read-only, and the decoy put at its path is untouched.
+    #[test]
+    fn the_mount_made_is_the_one_made_read_only_whatever_its_path_leads_to() {
+        use std::os::fd::AsFd;
+        use std::path::Path;
+        with_mounts("moved", |base, root, src| {
+            std::fs::create_dir_all(base.join("src/inner")).unwrap();
+            super::sys::mount(c"tmpfs", &super::sys::cstr(base.join("src/inner")).unwrap(), c"tmpfs", 0, None).unwrap();
+            let at = super::inroot::open(root, Path::new("data/in"), super::Last::Dir).unwrap();
+            let Some(mount) = super::bind_by_descriptor(src, at.fd.as_fd()) else {
+                assert!(!has_mount_descriptors(), "this kernel has open_tree and move_mount, and the bind through them failed");
+                eprintln!("skipped: this kernel has no open_tree and move_mount");
+                return;
+            };
+            assert_eq!(std::fs::read(base.join("root/data/in/file")).unwrap(), b"kept", "mounted");
+            std::fs::create_dir_all(base.join("decoy")).unwrap();
+            bind_dir(&super::sys::cstr(base.join("decoy")).unwrap(), base.join("root/other/in"));
+            swap_the_folder_above(base);
+
+            super::read_only_by_descriptor(mount.as_fd(), super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            assert!(refuses_writes(&base.join("root/away/in")), "the mount that was made is read-only");
+            assert!(refuses_writes(&base.join("root/away/in/inner")), "its nested submount is also read-only");
+            std::fs::write(base.join("root/data/in/new"), b"x").expect("the decoy mount put at its path is untouched");
+        });
+    }
+
+    /// The same where the mount can only be reached by its path: the start
+    /// fails, and no other mount is changed in its place.
+    #[test]
+    fn without_a_descriptor_a_path_that_leads_elsewhere_fails_the_start() {
+        use std::path::Path;
+        with_mounts("by-path", |base, root, src| {
+            let t = Path::new("data/in");
+            let changed = |what: &str| {
+                let err = super::read_only_by_path(root, t, src, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap_err();
+                assert!(err.to_string().contains("its mount point changed"), "{what}: {err}");
+            };
+            // Nothing in the way: read-only, as before.
+            bind_dir(src, base.join("root/data/in"));
+            super::read_only_by_path(root, t, src, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            assert!(refuses_writes(&base.join("root/data/in")));
+            std::fs::rename(base.join("root/data"), base.join("root/first")).unwrap();
+
+            // Another mount at the path.
+            bind_dir(src, base.join("root/data/in"));
+            std::fs::create_dir_all(base.join("decoy")).unwrap();
+            bind_dir(&super::sys::cstr(base.join("decoy")).unwrap(), base.join("root/other/in"));
+            swap_the_folder_above(base);
+            changed("another mount");
+            std::fs::write(base.join("root/data/in/new"), b"x").expect("the other mount is untouched");
+            std::fs::rename(base.join("root/data"), base.join("root/second")).unwrap();
+
+            // A plain folder at the path, then a link that leads to the folder above.
+            std::fs::create_dir_all(base.join("root/data/in")).unwrap();
+            changed("a folder");
+            std::fs::remove_dir(base.join("root/data/in")).unwrap();
+            std::os::unix::fs::symlink(".", base.join("root/data/in")).unwrap();
+            changed("a link");
+            std::fs::rename(base.join("root/data"), base.join("root/third")).unwrap();
+
+            // Another mount of the same source that is read-only already.
+            std::fs::rename(base.join("root/away"), base.join("root/data")).unwrap();
+            bind_dir(src, base.join("root/other/in"));
+            super::remount_ro_recursive(
+                &super::sys::cstr(base.join("root/other/in")).unwrap(),
+                super::sys::MOUNT_ATTR_RDONLY,
+                libc::MS_RDONLY,
+            )
+            .unwrap();
+            swap_the_folder_above(base);
+            changed("a read-only mount of the same source");
+            assert!(!refuses_writes(&base.join("root/away/in")), "the mount just made was not reached");
+
+            // When the source itself is already read-only, fallback succeeds without false positive.
+            let ro_src_dir = base.join("ro-src");
+            std::fs::create_dir_all(&ro_src_dir).unwrap();
+            let ro_src = super::sys::cstr(&ro_src_dir).unwrap();
+            bind_dir(&ro_src, ro_src_dir.clone());
+            super::remount_ro_recursive(&ro_src, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            let t_ro = Path::new("ro-target/in");
+            bind_dir(&ro_src, base.join("root/ro-target/in"));
+            super::read_only_by_path(root, t_ro, &ro_src, super::sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY).unwrap();
+            assert!(refuses_writes(&base.join("root/ro-target/in")));
+        });
+    }
+
+    /// End-to-end `apply_mount` with `ro: true` and `privileged: false`
+    /// exercises descriptor binding plus `harden_cgroup_mounts_fd` on both
+    /// directory and regular-file mounts.
+    #[test]
+    fn apply_mount_read_only_hardens_dir_and_file_binds_end_to_end() {
+        use std::ffi::CString;
+        with_mounts("apply-ro", |base, root, src| {
+            let dir_mount = super::Mount {
+                source: Some(src.to_owned()),
+                target: CString::new("app/dir").unwrap(),
+                ro: true,
+                dir: true,
+                copy_up: false,
+                tmpfs_opts: None,
+                tmpfs_flags: 0,
+                within: None,
+                subpath: None,
+                relabel: None,
+                loop_mount: None,
+            };
+            super::apply_mount(root, None, &dir_mount, false).unwrap();
+            assert_eq!(std::fs::read(base.join("root/app/dir/file")).unwrap(), b"kept");
+            assert!(refuses_writes(&base.join("root/app/dir")));
+
+            let file_mount = super::Mount {
+                source: Some(super::sys::cstr(base.join("src/file")).unwrap()),
+                target: CString::new("app/file").unwrap(),
+                ro: true,
+                dir: false,
+                copy_up: false,
+                tmpfs_opts: None,
+                tmpfs_flags: 0,
+                within: None,
+                subpath: None,
+                relabel: None,
+                loop_mount: None,
+            };
+            super::apply_mount(root, None, &file_mount, false).unwrap();
+            let err = std::fs::OpenOptions::new().write(true).open(base.join("root/app/file")).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EROFS));
+            assert_eq!(std::fs::read(base.join("root/app/file")).unwrap(), b"kept");
+        });
+    }
+
+    /// Poison / race test: another thread continuously swaps the parent folder
+    /// between `data` and a writable `decoy` mount while `bind_read_only`
+    /// runs. Every placed bind mount must stay read-only and the decoy mount
+    /// must never be accidentally remounted read-only.
+    #[test]
+    fn concurrent_parent_swap_never_leaves_ro_bind_writable() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        with_mounts("race", |base, root, src| {
+            if !has_mount_descriptors() {
+                eprintln!("skipped: kernel lacks open_tree/move_mount");
+                return;
+            }
+            std::fs::create_dir_all(base.join("decoy")).unwrap();
+            std::fs::create_dir_all(base.join("root/other")).unwrap();
+            bind_dir(&super::sys::cstr(base.join("decoy")).unwrap(), base.join("root/other/in"));
+
+            // Also verify same-filesystem (same dev, different ino) decoy is rejected in by-path fallback.
+            std::fs::create_dir_all(base.join("same-fs-decoy")).unwrap();
+            bind_dir(&super::sys::cstr(base.join("same-fs-decoy")).unwrap(), base.join("root/samedev/in"));
+            let err = super::read_only_by_path(
+                root,
+                Path::new("samedev/in"),
+                src,
+                super::sys::MOUNT_ATTR_RDONLY,
+                libc::MS_RDONLY,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("its mount point changed"), "same-dev decoy: {err}");
+            std::fs::write(base.join("root/samedev/in/ok"), b"1").expect("same-dev decoy untouched");
+
+            // Dangling symlink poison at the target path is rejected in by-path fallback.
+            std::fs::create_dir_all(base.join("root/poison")).unwrap();
+            std::os::unix::fs::symlink("/no/such/target", base.join("root/poison/in")).unwrap();
+            assert!(
+                super::read_only_by_path(
+                    root,
+                    Path::new("poison/in"),
+                    src,
+                    super::sys::MOUNT_ATTR_RDONLY,
+                    libc::MS_RDONLY,
+                )
+                .is_err()
+            );
+
+            // Live concurrent swap race: 30 rounds of descriptor-based bind_read_only.
+            for round in 0..30u32 {
+                let slot = format!("r{round}");
+                let dir_a = base.join("root").join(&slot);
+                let dir_b = base.join("root").join(format!("{slot}-moved"));
+                std::fs::create_dir_all(&dir_a).unwrap();
+                let target_rel = std::path::PathBuf::from(&slot).join("in");
+                let at = super::inroot::open(root, &target_rel, super::Last::Dir).unwrap();
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_t = Arc::clone(&stop);
+                let a_clone = dir_a.clone();
+                let b_clone = dir_b.clone();
+                let swapper = std::thread::spawn(move || {
+                    while !stop_t.load(Ordering::Relaxed) {
+                        let _ = std::fs::rename(&a_clone, &b_clone);
+                        let _ = std::fs::rename(&b_clone, &a_clone);
+                    }
+                });
+
+                let placed = super::bind_read_only(
+                    root,
+                    &target_rel,
+                    src,
+                    &at,
+                    super::sys::MOUNT_ATTR_RDONLY,
+                    libc::MS_RDONLY,
+                );
+
+                stop.store(true, Ordering::Relaxed);
+                swapper.join().unwrap();
+
+                let Some(fd) = placed.unwrap() else {
+                    eprintln!("skipped descriptor assertion: open_tree/move_mount refused");
+                    return;
+                };
+
+                // Check the exact mount via its descriptor, wherever the swapper left its path.
+                let fd_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd)));
+                assert!(refuses_writes(&fd_path), "round {round}: placed mount must refuse writes");
+                assert_eq!(std::fs::read(fd_path.join("file")).unwrap(), b"kept");
+                std::fs::write(base.join("root/other/in/check"), b"ok").expect("decoy mount stays writable");
+            }
+
+            // Read-write bind through descriptor keeps writes enabled and passes cgroup hardening via fd.
+            let rw_target = Path::new("rw/in");
+            let rw_at = super::inroot::open(root, rw_target, super::Last::Dir).unwrap();
+            if let Some(rw_fd) = super::bind_read_write(src, &rw_at).unwrap() {
+                super::harden_cgroup_mounts_fd(std::os::fd::AsFd::as_fd(&rw_fd)).unwrap();
+                let rw_path = std::path::PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&rw_fd)));
+                std::fs::write(rw_path.join("rw-ok"), b"1").expect("rw bind stays writable");
+            }
+        });
     }
 }

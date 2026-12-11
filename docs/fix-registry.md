@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### Security: read-only bind mounts are made read-only through their mount descriptor (unreleased)
+- Fixes: no issue (a read-only bind mount previously mounted read-write and then re-looked up its target path to remount it read-only; if another container wrote to a shared parent volume and swapped the path between the two steps, the remount could hit a decoy mount while leaving the new bind mount writable. `apply_mount_labeled` now clones the mount tree via `open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`, marks it read-only via `mount_setattr(AT_EMPTY_PATH | AT_RECURSIVE)` before attaching with `move_mount`, falls back to descriptor-based remounting when `mount_setattr` is unavailable, and verifies `(dev, ino)` and read-only state in the pre-5.2 path fallback; `harden_cgroup_mounts_fd` also operates on the mount descriptor directly)
+- Caused: none known
+- Caused by: -
+- Check: `crates/kiri-init/src/linux/container.rs::the_mount_made_is_the_one_made_read_only_whatever_its_path_leads_to`, `crates/kiri-init/src/linux/container.rs::without_a_descriptor_a_path_that_leads_elsewhere_fails_the_start`, `crates/kiri-init/src/linux/container.rs::a_read_only_bind_makes_nested_submounts_read_only_recursively`
+
 ### Security: cap `docker load` and `docker import` archive streams against zip bombs (unreleased)
 - Fixes: #1232 (classic `docker load` entries streamed to disk with no per-entry, cumulative-stream, or entry-count cap, and `docker import` decompressed gzip/zstd uploads into the store unbounded, allowing a small compressed zip bomb or multi-entry tar bomb to fill disk or exhaust memory. Adds per-entry header checks, cumulative declared-size checks, a `BoundedReader` capping total decompressed archive bytes at `MAX_IMAGE_UNPACK_BYTES` (64 GiB), a 16,384 entry-count cap in `crates/kiri-image/src/archive.rs`, and `copy_bounded` in `crates/kiri/src/daemon/api.rs` for `docker import`, cleaning up any partially ingested blobs and temp files on rejection)
 - Caused: none known

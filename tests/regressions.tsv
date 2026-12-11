@@ -3,6 +3,9 @@
 # Allowed check names: a check in tests/*.sh, tests/ui/<file>.js,
 # <crates|xtask>/.../<file>.rs::<test_fn>, or guest/kernel/patches/<file>.patch.
 # Every bug fix adds its check here; python3 tests/lib/check-regressions.py verifies every row.
+crates/kiri-init/src/linux/container.rs::the_mount_made_is_the_one_made_read_only_whatever_its_path_leads_to	#1348	read-only bind mounts looked up the target path a second time to remount read-only, allowing a concurrent container writing a parent volume to swap a decoy onto the path and leave the new bind mount writable
+crates/kiri-init/src/linux/container.rs::without_a_descriptor_a_path_that_leads_elsewhere_fails_the_start	#1348	without open_tree/move_mount descriptors, a swapped or poisoned mount point path during read-only bind remount must fail container start without remounting a decoy
+crates/kiri-init/src/linux/container.rs::concurrent_parent_swap_never_leaves_ro_bind_writable	#1348	a live concurrent parent-directory rename swap during read-only bind setup must never leave the placed mount writable or remount a decoy
 crates/kiri-image/src/archive.rs::an_entry_larger_than_the_image_ceiling_is_refused	#1232	docker load allowed a single tar entry larger than MAX_IMAGE_UNPACK_BYTES to stream to disk unbounded
 crates/kiri-image/src/archive.rs::load_refuses_multi_entry_cumulative_bomb_and_cleans_up	#1232	docker load allowed multiple entries below the per-entry cap to exceed MAX_IMAGE_UNPACK_BYTES cumulatively
 crates/kiri-image/src/archive.rs::load_refuses_gzip_zip_bomb_and_cleans_up	#1232	docker load decompressed gzip/zstd zip bombs past MAX_IMAGE_UNPACK_BYTES without aborting or cleaning up ingested blobs
