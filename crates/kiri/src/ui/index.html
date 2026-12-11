@@ -3153,6 +3153,26 @@ const VM = LINUX ? "Engine" : "Linux VM";
 /* Whether Share is in this build: the status event says (Kiri Dev on the Mac, every Kiri on Windows). */
 const shareOn = () => !!(ui.status?.share ?? ui.status?.dev);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+/* An HTML string that html`` splices as it is (see raw). */
+const RAW = Symbol("raw");
+/* Marks an HTML fragment for html``: it is spliced as it is, not escaped. Only
+   pass markup built in this page (icons, buttons, rows), never a name, a log
+   line, an error or any other text that came from outside. */
+const raw = (s) => ({ [RAW]: String(s ?? "") });
+/* A tagged template for HTML: every ${} is escaped unless it is raw(...).
+   Prefer it over a plain template for anything assigned to innerHTML,
+   setHTML or morph: a forgotten esc() then shows as text instead of injecting
+   markup. */
+function html(strings, ...vals) {
+  let out = strings[0];
+  for (let i = 0; i < vals.length; i++) out += htmlVal(vals[i]) + strings[i + 1];
+  return out;
+}
+function htmlVal(v) {
+  if (v == null) return "";
+  if (typeof v === "object" && RAW in v) return v[RAW];
+  return esc(v);
+}
 
 const ui = { acting: new Map(), gacting: new Map(), running: new Set(), launched: new Map(), runWatch: new Map(), need: null, probed: new Map(), probing: new Set(), why: new Map(), startErr: {}, fixed: null, openTab: null, listening: new Map(), starting: new Map(), scans: new Map(), scanf: { sev: "", fix: false, own: false }, view: "containers", vm: "stopped", containers: [], images: [], volumes: [], volSizes: {}, volSizesLoading: false, volSizesAt: 0, volSizesKey: "", volSizesInFlight: 0, networks: [], sort: { images: { key: "pulled", desc: true } }, filter: "", suffix: "kiri.localhost", collapsed: new Set(), res: null, resDraft: {}, storage: null, stErr: "", stReclaiming: false, stReclaimed: null, stPruning: false, stPruned: null, bset: null, bsetDraft: null, vmnet: null, shellPath: null, shellPathBusy: false, proxy: null, pxDraft: {}, rports: null, rpDraft: {}, rpAt: 0, regcfg: null, regBase: null, regDraft: { insecure: [], mirrors: [] }, regAdd: { insecure: "", mirrors: "" }, dockersock: null, sockTaking: false, ctxSwitching: false,
   imp: { sources: null, source: null, inv: null, picked: { images: new Set(), volumes: new Set(), containers: new Set() }, steps: {}, running: false, summary: "" },
@@ -6077,7 +6097,7 @@ const matchContainer = (c) => match(c.Names[0], c.Image) ||
 // The tab is said too, when it narrows the list as well.
 function noMatch(before = "") {
   const tab = LISTS[ui.view]?.tabs?.find(([k]) => k === tabOf(ui.view))?.[1];
-  setHTML($("content"), `${before}<div class="empty"><p>${ui.filter ? (tab ? tr("Nothing matches “{q}” in {tab}.", { q: esc(ui.filter), tab: tr(tab) }) : tr("Nothing matches “{q}”.", { q: esc(ui.filter) })) : tr("Nothing here.")}</p></div>`);
+  setHTML($("content"), html`${raw(before)}<div class="empty"><p>${ui.filter ? (tab ? tr("Nothing matches “{q}” in {tab}.", { q: ui.filter, tab: tr(tab) }) : tr("Nothing matches “{q}”.", { q: ui.filter })) : tr("Nothing here.")}</p></div>`);
 }
 /* i18n */ void [tr("Running"), tr("Stopped"), tr("Failed"), tr("In use"), tr("Unused"), tr("Untagged"), tr("Building"), tr("Completed"), tr("Canceled"), tr("Waiting"), tr("Done"), tr("Failing")];
 
@@ -6112,8 +6132,8 @@ function renderContainers() {
   // A Compose project's containers are in Compose only; the list says how many, with a link there.
   const items = sortBy(listed("containers"), "containers", CONTAINER_SORT), inCmp = kept("compose").length;
   const link = (s) => s.replace("<a>", '<button type="button" class="lnk" data-ctrcompose>').replace("</a>", "</button>");
-  if (!kept("containers").length && inCmp) return setHTML($("content"), `<div class="empty ctr-allcmp"><div><svg class="i art" viewBox="0 0 256 256"><path d="${PH.cube}"/></svg>
-    <h3>${link(trn(inCmp, "Your only container is in a <a>Compose project</a>", "All {n} containers are in <a>Compose projects</a>"))}</h3></div></div>`);
+  if (!kept("containers").length && inCmp) return setHTML($("content"), html`<div class="empty ctr-allcmp"><div><svg class="i art" viewBox="0 0 256 256"><path d="${raw(PH.cube)}"/></svg>
+    <h3>${raw(link(trn(inCmp, "Your only container is in a <a>Compose project</a>", "All {n} containers are in <a>Compose projects</a>")))}</h3></div></div>`);
   if (!kept("containers").length) return renderEmpty("containers");
   if (!items.length) return noMatch();
   table(CTR_COLS(), items.map((c) => containerRow(c)), "containers", undefined,
@@ -6216,7 +6236,7 @@ function cmpLogos(logos) {
   if (!host) { document.body.insertAdjacentHTML("afterbegin", '<svg id="cmp-logos" width="0" height="0" style="position:absolute" aria-hidden="true"></svg>'); host = document.getElementById("cmp-logos"); }
   const add = Object.entries(logos || {}).filter(([k]) => !(k in LOGO_HEX));
   for (const [k, [hex]] of add) LOGO_HEX[k] = hex;
-  if (add.length) host.insertAdjacentHTML("beforeend", add.map(([k, [, d]]) => `<symbol id="lg-${esc(k)}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`).join(""));
+  if (add.length) host.insertAdjacentHTML("beforeend", add.map(([k, [, d]]) => html`<symbol id="lg-${k}" viewBox="0 0 24 24"><path d="${raw(d)}"/></symbol>`).join(""));
 }
 // A service's tile: its logo (one <use> of the page's symbol), or a plain icon.
 function cmpTile(t, s, cls = "") {
@@ -6356,12 +6376,12 @@ function cmpNoteRow(p, n, last) {
 // Not started (opened from its file): Start all is Apply's, in the words of a not-created service's Start.
 const cmpIdleStart = () => ibtn("play", tr("Apply the compose file to create it"), "disabled", "go");
 function renderCompose() {
-  if (!cmp.list) { cmpAsk(); return setHTML($("content"), `<div class="empty">${cmpSpin()}</div>`); }
+  if (!cmp.list) { cmpAsk(); return setHTML($("content"), html`<div class="empty">${raw(cmpSpin())}</div>`); }
   if (cmp.opening && cmpProject(cmp.opening)) { const n = cmp.opening; cmp.opening = null; return cmpOpen(n); }
   if (cmp.open && !cmpProject(cmp.open)) { cmp.open = null; renderHead(); }
   if (cmp.open) return renderComposePage();
   const projects = cmp.list.projects || [];
-  if (!kept("compose").length && !projects.length) return setHTML($("content"), `<div class="empty"><h3>${tr("No Compose projects yet")}</h3><p>${tr("Projects you start with {cmd} show up here once they have run on Kiri.", { cmd: "<code>docker compose up</code>" })}</p></div>`);
+  if (!kept("compose").length && !projects.length) return setHTML($("content"), html`<div class="empty"><h3>${tr("No Compose projects yet")}</h3><p>${raw(tr("Projects you start with {cmd} show up here once they have run on Kiri.", { cmd: "<code>docker compose up</code>" }))}</p></div>`);
   // The containers as Containers sorts them; a project sits where its first one lands.
   const items = sortBy(listed("compose"), "compose", CONTAINER_SORT), all = tabOf("compose") === "all";
   // Under All only, as the tabs count containers: services with no container, and projects with none (after the rest).
@@ -6408,46 +6428,46 @@ function cmpActs() {
     : `<button class="btn sm primary" data-cmpapply${!cmpCanApply() ? " disabled" : ""}>${run ? `<span class="hspin"></span> ${tr("Applying…")}` : tr("Apply")}</button>`}`;
 }
 function renderComposePage() {
-  const p = cmpProject(cmp.open), pe = esc(p.name), c = cmpCounts(p);
-  setHTML($("title"), `<span class="crumb"><button data-cmpback>Compose</button><span aria-hidden="true">›</span><span title="${pe}">${pe}</span></span>`);
+  const p = cmpProject(cmp.open), c = cmpCounts(p);
+  setHTML($("title"), html`<span class="crumb"><button data-cmpback>Compose</button><span aria-hidden="true">›</span><span title="${p.name}">${p.name}</span></span>`);
   $("subtitle").textContent = "";
   const key = `${p.name}/${cmp.tab}`;
-  const head = `<div class="tile cmp">${svgOf("stack")}</div><div class="who"><b title="${pe}">${pe}</b></div>${cmpPill(p)}<span class="spacer"></span>
-      <span class="acts-row">${cmpProjBtns(p).join("")}</span>
-      <dl class="dfacts"><div><dt>${tr("File")}</dt><dd class="mono" title="${esc(p.files?.[0] || "")}">${esc(p.files?.[0] || "—")}</dd></div><div><dt>${tr("Services")}</dt><dd>${cmpSvcCount(p)}</dd></div><div><dt>${tr("Network")}</dt><dd>${cmpNet(p)}</dd></div>${p.updated ? `<div><dt>${tr("Created")}</dt><dd title="${tr("Newest container created {time}", { time: ago(p.updated) })}">${ago(p.updated)}</dd></div>` : ""}</dl>`;
+  const head = html`<div class="tile cmp">${raw(svgOf("stack"))}</div><div class="who"><b title="${p.name}">${p.name}</b></div>${raw(cmpPill(p))}<span class="spacer"></span>
+      <span class="acts-row">${raw(cmpProjBtns(p).join(""))}</span>
+      <dl class="dfacts"><div><dt>${tr("File")}</dt><dd class="mono" title="${p.files?.[0] || ""}">${p.files?.[0] || "—"}</dd></div><div><dt>${tr("Services")}</dt><dd>${cmpSvcCount(p)}</dd></div><div><dt>${tr("Network")}</dt><dd>${raw(cmpNet(p))}</dd></div>${p.updated ? raw(`<div><dt>${tr("Created")}</dt><dd title="${tr("Newest container created {time}", { time: ago(p.updated) })}">${ago(p.updated)}</dd></div>`) : ""}</dl>`;
   const sf = (k, label, dot, n, bad) => n || cmp.sfilter === k ? `<button class="ltab${bad && n ? " bad" : ""}" data-cmpsf="${k}" aria-pressed="${cmp.sfilter === k}">${dot ? `<i class="${dot}"></i>` : ""}${tr(label)}<span class="n">${n}</span></button>` : "";
   // The Services tab's pills, as Containers' tabs: its containers by state; a service with no container under All only.
   const cs = ui.containers.filter((c) => cmpOf(c) === p.name), nst = (k) => cs.filter((c) => ctrState(c) === k).length;
-  const tabs = CMP_TABS.map(([k, l]) => `<button data-cmptab="${k}" aria-current="${cmp.tab === k}">${tr(l)}${k === "file" && cmpDirty() ? `<span class="edot" title="${tr("Not applied")}"></span>` : ""}</button>`).join("")
-    + (cmp.tab === "services" ? `<span class="ltabs cmp-sf">${sf("all", "All", "", cs.length + cmpUnmade(p).length)}${sf("running", "Running", "moss", nst("running"))}${sf("stopped", "Stopped", "", nst("stopped"))}${sf("failed", "Failed", "red", nst("failed"), true)}</span>` : "");
+  const tabs = CMP_TABS.map(([k, l]) => html`<button data-cmptab="${k}" aria-current="${cmp.tab === k}">${tr(l)}${k === "file" && cmpDirty() ? raw(`<span class="edot" title="${tr("Not applied")}"></span>`) : ""}</button>`).join("")
+    + (cmp.tab === "services" ? html`<span class="ltabs cmp-sf">${raw(sf("all", "All", "", cs.length + cmpUnmade(p).length))}${raw(sf("running", "Running", "moss", nst("running")))}${raw(sf("stopped", "Stopped", "", nst("stopped")))}${raw(sf("failed", "Failed", "red", nst("failed"), true))}</span>` : "");
   // The file's own tab says when its file can't be found: said there once, not here too.
   // A file read since that found it: the list's "can't find" is stale.
   // By name, the file's tab says it where the plan would be: not twice.
   const pw = cmpWarns(p).filter((w) => !(p.byname && cmp.tab === "file" && w === CMP_ERR.byName()));
   const noFileErr = p.error === CMP_NO_FILE || p.error === CMP_NO_COMPOSE_FILE;
-  const warn = p.error && !(noFileErr && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? `<p class="${p.error === CMP_NO_COMPOSE_FILE ? "muted cmp-asedited" : "warn"}">${noFileErr ? cmpNoFile(p.error) : tr("Kiri can't read the compose file: {error}", { error: esc(p.error) })}</p>${pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}` : pw.map((w) => `<p class="warn">${esc(w)}</p>`).join("");
+  const warn = p.error && !(noFileErr && cmp.file && (!cmp.file.error || cmp.tab === "file")) ? html`<p class="${p.error === CMP_NO_COMPOSE_FILE ? "muted cmp-asedited" : "warn"}">${noFileErr ? raw(cmpNoFile(p.error)) : tr("Kiri can't read the compose file: {error}", { error: p.error })}</p>${raw(pw.map((w) => html`<p class="warn">${w}</p>`).join(""))}` : raw(pw.map((w) => html`<p class="warn">${w}</p>`).join(""));
   // The file's tab keeps its editor while the lists refresh: only the head, actions and warning change.
   if (cmp.key === key && $("cmp-tab")) {
-    morph($("cmp-head"), head); morph($("cmp-tabs"), `${tabs}<span class="spacer"></span><span class="dacts" id="cmp-acts">${cmpActs()}</span>`); setHTML($("cmp-warn"), warn);
+    morph($("cmp-head"), head); morph($("cmp-tabs"), html`${raw(tabs)}<span class="spacer"></span><span class="dacts" id="cmp-acts">${raw(cmpActs())}</span>`); setHTML($("cmp-warn"), warn);
     if (cmp.tab !== "file") cmpTab(p);
     return;
   }
   cmp.key = key;
-  $("content").innerHTML = `<div class="dhead" id="cmp-head">${head}</div>
-    <div class="dtabs" role="tablist" id="cmp-tabs">${tabs}<span class="spacer"></span><span class="dacts" id="cmp-acts">${cmpActs()}</span></div>
-    <div id="cmp-warn">${warn}</div>
-    ${p.fresh && !p.byname ? `<p class="muted cmp-asedited">${tr("Not started yet. Apply on the Compose file tab brings every service up.")}</p>` : ""}
+  $("content").innerHTML = html`<div class="dhead" id="cmp-head">${raw(head)}</div>
+    <div class="dtabs" role="tablist" id="cmp-tabs">${raw(tabs)}<span class="spacer"></span><span class="dacts" id="cmp-acts">${raw(cmpActs())}</span></div>
+    <div id="cmp-warn">${raw(warn)}</div>
+    ${p.fresh && !p.byname ? raw(`<p class="muted cmp-asedited">${tr("Not started yet. Apply on the Compose file tab brings every service up.")}</p>`) : ""}
     <div id="cmp-tab"></div>`;
   cmpTab(p);
 }
 function cmpTab(p) {
   const el = $("cmp-tab");
-  if (cmp.tab === "structure" && (p.byname || p.error === CMP_NO_COMPOSE_FILE) && !p.services.length) morph(el, `<div class="empty"><p>${tr("No services")}</p></div>`);
+  if (cmp.tab === "structure" && (p.byname || p.error === CMP_NO_COMPOSE_FILE) && !p.services.length) morph(el, html`<div class="empty"><p>${tr("No services")}</p></div>`);
   else if (cmp.tab === "structure") {
     const draft = (cmpDirty() || p.fresh) && cmp.plan?.services;
     const svcs = draft ? cmp.plan.services.map((s) => ({ ...s, tech: p.services.find((x) => x.name === s.name)?.tech })) : p.services;
     const vp0 = $("cmp-vp"), vTop = vp0?.scrollTop || 0, vLeft = vp0?.scrollLeft || 0;
-    const draw = () => { morph(el, `${draft && !p.fresh ? `<p class="muted cmp-asedited">${tr("Showing the file as edited, not applied yet.")}</p>` : ""}${cmpMap(p, svcs, draft ? cmp.plan.steps : null)}`); cmpMapSize(); };
+    const draw = () => { morph(el, html`${raw(draft && !p.fresh ? `<p class="muted cmp-asedited">${tr("Showing the file as edited, not applied yet.")}</p>` : "")}${raw(cmpMap(p, svcs, draft ? cmp.plan.steps : null))}`); cmpMapSize(); };
     draw();
     // Laid out for the box it really has: once more when its size is new.
     const vp = $("cmp-vp"), room = vp ? { w: vp.clientWidth, h: vp.clientHeight } : null, was = cmp.map.room;
@@ -6459,7 +6479,7 @@ function cmpTab(p) {
     // The project's rows as the list draws them, without the project's own row: its containers, then its services with none.
     const f = cmp.sfilter, cs = sortBy(ui.containers.filter((c) => cmpOf(c) === p.name && (f === "all" || ctrState(c) === f)), "cmpsvcs", CONTAINER_SORT);
     const rows = [...cs.map((c) => containerRow(c, false, { view: "compose", remove: false, file: p.error !== CMP_NO_COMPOSE_FILE })), ...(f === "all" ? cmpUnmade(p).map((s) => cmpSvcRow(p, s, false)) : [])];
-    const svcHtml = rows.length ? `<table data-view="cmpsvcs"><thead><tr>${heads(CTR_COLS(), "cmpsvcs")}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : `<div class="empty"><p>${tr("No services")}</p></div>`;
+    const svcHtml = rows.length ? html`<table data-view="cmpsvcs"><thead><tr>${raw(heads(CTR_COLS(), "cmpsvcs"))}<th class="r">${tr("Actions")}</th></tr></thead><tbody>${raw(rows.join(""))}</tbody></table>` : html`<div class="empty"><p>${tr("No services")}</p></div>`;
     if (svcHtml === el._svcHtml && el.firstElementChild) return;
     morph(el, svcHtml);
     el._svcHtml = svcHtml;
@@ -6468,8 +6488,9 @@ function cmpTab(p) {
     if (!cmp.logs) { send("composelogs", { name: p.name }); cmp.logs = { loading: true }; }
     const lines = cmp.logs.lines || [], svcs = [...new Set(lines.map((l) => l.svc))];
     const shown = cmp.logNewest ? [...lines].reverse() : lines;
-    const logHtml = `<div class="logbar"><span class="spacer" style="flex:1"></span>${logSortBtn(cmp.logNewest, "data-cmplogsort")}${btn(tr("Refresh"), "data-cmplogs")}</div><div class="cmp-logs">${cmp.logs.loading ? `<p>${cmpSpin()}</p>` : cmp.logs.error ? `<p class="warn">${esc(cmp.logs.error)}</p>` : !shown.length ? `<p class="muted">${tr("No logs yet.")}</p>`
-      : shown.map((l) => `<div><span class="t">${esc(l.t.slice(11, 19))}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${esc(l.svc)}">${esc(l.svc)}</span>${esc(l.text)}</div>`).join("")}</div>`;
+    const logsBody = cmp.logs.loading ? html`<p>${raw(cmpSpin())}</p>` : cmp.logs.error ? html`<p class="warn">${cmp.logs.error}</p>` : !shown.length ? html`<p class="muted">${tr("No logs yet.")}</p>`
+      : shown.map((l) => html`<div><span class="t">${l.t.slice(11, 19)}</span><span class="svc" style="color:var(--c${svcs.indexOf(l.svc) % 5})" title="${l.svc}">${l.svc}</span>${l.text}</div>`).join("");
+    const logHtml = html`<div class="logbar"><span class="spacer" style="flex:1"></span>${raw(logSortBtn(cmp.logNewest, "data-cmplogsort"))}${raw(btn(tr("Refresh"), "data-cmplogs"))}</div><div class="cmp-logs">${raw(logsBody)}</div>`;
     if (logHtml === el._cmpLogHtml && el.querySelector(".cmp-logs")) return;
     const prev = el.querySelector(".cmp-logs"), lTop = prev?.scrollTop || 0, lLeft = prev?.scrollLeft || 0;
     const sortFlipped = cmp._logSortFlip; cmp._logSortFlip = false;
@@ -6628,12 +6649,12 @@ function cmpHl(text, saved, bad) {
   }).join("\n");
 }
 function cmpFileTab(p, el) {
-  if (!cmp.file) return setHTML(el, `<p>${cmpSpin()}</p>`);
-  if (cmp.file.error) return setHTML(el, `<p class="${cmp.file.error === CMP_NO_COMPOSE_FILE ? "muted" : "warn"}">${cmpNoFile(cmp.file.error)}</p>`);
+  if (!cmp.file) return setHTML(el, html`<p>${raw(cmpSpin())}</p>`);
+  if (cmp.file.error) return setHTML(el, html`<p class="${cmp.file.error === CMP_NO_COMPOSE_FILE ? "muted" : "warn"}">${raw(cmpNoFile(cmp.file.error))}</p>`);
   if (cmp.draft == null) cmp.draft = cmp.file.text;
-  el.innerHTML = `<div id="cmp-conflict"></div><div class="cmp-file"><div class="outline" id="cmp-outline"></div>
-    <div class="cmp-edcol"><div class="edhead">${svgOf("logs")}<span class="path" title="${esc(cmp.file.path)}">${esc(cmp.file.path)}</span><span class="state" id="cmp-edstate"></span></div>
-      <div class="ed"><div class="gut" id="cmp-gut"></div><div class="body"><pre id="cmp-pre"></pre><textarea id="cmp-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Compose file")}"${cmpByName() ? " readonly" : ""}></textarea></div></div></div>
+  el.innerHTML = html`<div id="cmp-conflict"></div><div class="cmp-file"><div class="outline" id="cmp-outline"></div>
+    <div class="cmp-edcol"><div class="edhead">${raw(svgOf("logs"))}<span class="path" title="${cmp.file.path}">${cmp.file.path}</span><span class="state" id="cmp-edstate"></span></div>
+      <div class="ed"><div class="gut" id="cmp-gut"></div><div class="body"><pre id="cmp-pre"></pre><textarea id="cmp-ta" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="${tr("Compose file")}"${cmpByName() ? raw(" readonly") : ""}></textarea></div></div></div>
     <div class="plan" id="cmp-plan"></div></div>`;
   const ta = $("cmp-ta");
   ta.value = cmp.draft;
@@ -6651,8 +6672,9 @@ function cmpScroll() {
 function cmpDraw() {
   const ta = $("cmp-ta"); if (!ta) return;
   const d = cmpDirty(), un = cmpUnapplied(), pend = cmpPending(), bad = cmp.plan?.error?.line || 0;
-  $("cmp-pre").innerHTML = cmpHl(ta.value, cmp.file.text, bad) + "\n";
-  $("cmp-gut").innerHTML = ta.value.split("\n").map((_, i) => `<div${bad === i + 1 ? ' class="bad"' : ""}>${i + 1}</div>`).join("");
+  $("cmp-pre").innerHTML = html`${raw(cmpHl(ta.value, cmp.file.text, bad))}
+`;
+  $("cmp-gut").innerHTML = ta.value.split("\n").map((_, i) => html`<div class="${bad === i + 1 ? "bad" : ""}">${i + 1}</div>`).join("");
   cmpScroll();
   const st = $("cmp-edstate"), broken = !d && cmp.plan?.error, off = d || un || broken || (pend && !cmpFresh());
   st.className = `state${off ? " dirty" : ""}`;
@@ -6660,15 +6682,15 @@ function cmpDraw() {
   st.textContent = cmpByName() ? tr("(read-only)") : d ? tr("Edited, not applied") : broken ? (broken.line ? tr("Saved, but line {n} has an error", { n: broken.line }) : /^yamlInc?$/.test(broken.errkey) ? tr("Saved, but an included file has an error") : tr("Saved, but the file has an error")) : cmpFresh() ? tr("Saved, not started yet") : un && !(un.hash && cmp.file.hash && un.hash !== cmp.file.hash) ? tr("Saved, not applied: {error}", { error: un.error || "" }) : pend || un ? tr("Saved, not applied") : cmp.plan ? tr("Saved, matches what runs") : tr("Saved");
   st.title = st.textContent;
   const cf = $("cmp-conflict");
-  if (cf) cf.innerHTML = cmp.gone ? `<div class="cmp-conflict" role="alert"><b>${tr("The compose file is gone from its folder.")}</b> ${tr("Your edits stay here. Apply waits until the file is back.")}</div>`
-    : cmp.conflict ? `<div class="cmp-conflict" role="alert"><b>${cmp.conflict.back ? tr("The compose file is back, and differs from your edits.") : tr("The file changed outside Kiri.")}</b><span class="spacer"></span>${btn(tr("Reload (lose your edits)"), "data-cmpreload")}${btn(tr("Keep editing"), "data-cmpkeep")}${cmp.conflict.hash ? btn(tr("Overwrite their changes"), "data-cmpoverwrite", "danger") : ""}</div>` : "";
+  if (cf) cf.innerHTML = cmp.gone ? html`<div class="cmp-conflict" role="alert"><b>${tr("The compose file is gone from its folder.")}</b> ${tr("Your edits stay here. Apply waits until the file is back.")}</div>`
+    : cmp.conflict ? html`<div class="cmp-conflict" role="alert"><b>${cmp.conflict.back ? tr("The compose file is back, and differs from your edits.") : tr("The file changed outside Kiri.")}</b><span class="spacer"></span>${raw(btn(tr("Reload (lose your edits)"), "data-cmpreload"))}${raw(btn(tr("Keep editing"), "data-cmpkeep"))}${cmp.conflict.hash ? raw(btn(tr("Overwrite their changes"), "data-cmpoverwrite", "danger")) : ""}</div>` : "";
   // The outline: each service, marked new, changed or broken; a click goes to its line.
   const lines = cmpLines(ta.value), acts = new Map(); ((d || cmpFresh() || un || pend) && cmp.plan?.steps || []).forEach((s) => acts.set(s.n, s.act));
   const badSvc = bad ? [...lines].filter(([, l]) => l <= bad).pop()?.[0] : null;
   const tech = (n) => cmpProject(cmp.open)?.services.find((s) => s.name === n);
-  $("cmp-outline").innerHTML = `<div class="oh">${trn(lines.size, "{n} service", "{n} services")}</div>` + [...lines].map(([n, l]) => `<button data-cmpgo="${l}" title="${tr("Starts on line {n} · click to jump there", { n: l })}"><i class="${n === badSvc ? "bad" : acts.get(n) && acts.get(n) !== "same" ? acts.get(n) : ""}"></i>${cmpTile(tech(n)?.tech, tech(n), "xs")}<span class="on" title="${esc(n)}">${esc(n)}</span><span class="ln">${tr("line {n}", { n: l })}</span></button>`).join("");
+  $("cmp-outline").innerHTML = html`<div class="oh">${trn(lines.size, "{n} service", "{n} services")}</div>` + [...lines].map(([n, l]) => html`<button data-cmpgo="${l}" title="${tr("Starts on line {n} · click to jump there", { n: l })}"><i class="${n === badSvc ? "bad" : acts.get(n) && acts.get(n) !== "same" ? acts.get(n) : ""}"></i>${raw(cmpTile(tech(n)?.tech, tech(n), "xs"))}<span class="on" title="${n}">${n}</span><span class="ln">${tr("line {n}", { n: l })}</span></button>`).join("");
   cmpPlanDraw();
-  const tabs = $("cmp-tabs"); if (tabs) { $("cmp-acts").innerHTML = cmpActs(); const ft = tabs.querySelector('[data-cmptab="file"]'); ft.querySelector(".edot")?.remove(); if (d) ft.insertAdjacentHTML("beforeend", `<span class="edot" title="${tr("Not applied")}"></span>`); }
+  const tabs = $("cmp-tabs"); if (tabs) { $("cmp-acts").innerHTML = cmpActs(); const ft = tabs.querySelector('[data-cmptab="file"]'); ft.querySelector(".edot")?.remove(); if (d) ft.insertAdjacentHTML("beforeend", html`<span class="edot" title="${tr("Not applied")}"></span>`); }
   // A note above it (the file gone, changed outside) moves it down: it still ends at the window's bottom.
   cmpFileSize();
 }
@@ -6702,14 +6724,14 @@ function cmpPlanDraw() {
   const blind = pl?.warn?.errkey === "hiddenCheck" && !steps.length ? tr("Kiri can't show the plan with {name} hidden. {apply} will run docker compose up.", { name: pl.warn.errargs?.name || "", apply: tr("Apply") })
  : "";
   const wait = cmp.planWait === cmp.seq && cmp.plan?.seq !== cmp.seq ? cmpSpin() : "";
-  el.innerHTML = `<h4>${tr("What Apply does")}</h4>${wait ? `<p class="lede">${wait}</p>` : ""}<p class="lede">${!d ? tr("Nothing yet: the file matches what's running. Change it and this lists what happens to each service.") : pl?.error ? tr("Fix the file first.") : blind ? esc(blind) : pl ? sum : tr("Loading…")}</p>
-    ${d && pl?.warn && !pl.error ? `<div class="err warn">${esc(cmpErr({ ...pl.warn, error: pl.warn.text }))}</div>` : ""}
-    ${d && pl?.namewarn && !pl.error ? `<div class="err warn">${esc(cmpErr({ ...pl.namewarn, error: pl.namewarn.text }))}</div>` : !d && cmpNameWarn(cmpProject(cmp.open) || {}) ? `<div class="err warn">${esc(cmpNameWarn(cmpProject(cmp.open)))}</div>` : ""}
-    ${d && pl?.error ? `<div class="err">${pl.error.line ? `<b>${tr("Line {n}.", { n: pl.error.line })}</b> ` : ""}${esc(pl.error.text)}</div>` : ""}
-    <ul>${d && !pl?.error ? shown.map((s) => `<li class="a-${s.act}"${s.more ? "" : ` data-cmpgoto="${esc(s.n)}"`}><span class="ic">${mark[s.act]}</span><span class="what" title="${esc(s.n)}">${esc(s.n)}</span>${run?.svc[s.n] ? `<span class="act live">${cmpStep(run.svc[s.n])}</span>` : `<span class="act">${label[s.act]}</span>`}${s.more ? `<span class="why">${esc(s.more)}</span>` : why(s) ? `<span class="why">${why(s)}</span>` : ""}</li>`).join("") : ""}</ul>
-    ${run?.lines.length ? `<pre class="cmp-run">${esc(run.lines.slice(-8).join("\n"))}</pre>` : ""}
-    ${cmpFailedBox()}
-    <div class="foot"><span class="note">${tr("Saves the file, then runs {cmd}. Unchanged services keep running.", { cmd: '<span class="mono">docker compose up -d</span>' })}</span></div>`;
+  el.innerHTML = html`<h4>${tr("What Apply does")}</h4>${wait ? raw(`<p class="lede">${wait}</p>`) : ""}<p class="lede">${!d ? tr("Nothing yet: the file matches what's running. Change it and this lists what happens to each service.") : pl?.error ? tr("Fix the file first.") : blind ? blind : pl ? raw(sum) : tr("Loading…")}</p>
+    ${d && pl?.warn && !pl.error ? html`<div class="err warn">${cmpErr({ ...pl.warn, error: pl.warn.text })}</div>` : ""}
+    ${d && pl?.namewarn && !pl.error ? html`<div class="err warn">${cmpErr({ ...pl.namewarn, error: pl.namewarn.text })}</div>` : !d && cmpNameWarn(cmpProject(cmp.open) || {}) ? html`<div class="err warn">${cmpNameWarn(cmpProject(cmp.open))}</div>` : ""}
+    ${d && pl?.error ? html`<div class="err">${pl.error.line ? html`<b>${tr("Line {n}.", { n: pl.error.line })}</b> ` : ""}${pl.error.text}</div>` : ""}
+    <ul>${d && !pl?.error ? raw(shown.map((s) => html`<li class="a-${s.act}"${s.more ? "" : raw(` data-cmpgoto="${esc(s.n)}"`)}><span class="ic">${raw(mark[s.act])}</span><span class="what" title="${s.n}">${s.n}</span>${run?.svc[s.n] ? html`<span class="act live">${cmpStep(run.svc[s.n])}</span>` : html`<span class="act">${label[s.act]}</span>`}${s.more ? html`<span class="why">${s.more}</span>` : why(s) ? html`<span class="why">${why(s)}</span>` : ""}</li>`).join("")) : ""}</ul>
+    ${run?.lines.length ? raw(`<pre class="cmp-run">${esc(run.lines.slice(-8).join("\n"))}</pre>`) : ""}
+    ${raw(cmpFailedBox())}
+    <div class="foot"><span class="note">${raw(tr("Saves the file, then runs {cmd}. Unchanged services keep running.", { cmd: '<span class="mono">docker compose up -d</span>' }))}</span></div>`;
 }
 // After Apply: the services it made or started that stopped right after, each with a link to its logs.
 function cmpFailedBox() {
@@ -6967,10 +6989,10 @@ function openPortMenu(anchor, id) {
   menu.id = "port-pop";
   menu.dataset.portid = id;
   menu.setAttribute("role", "menu");
-  menu.innerHTML = `<div class="hd"><span>${tr("Ports")}</span><span class="n">${all.length}</span></div>` + all.map((p) => {
+  menu.innerHTML = html`<div class="hd"><span>${tr("Ports")}</span><span class="n">${all.length}</span></div>` + all.map((p) => {
     const url = portHref(p);
-    return `<div class="port-item"><button type="button" role="menuitem" class="port-go" data-open="${url}" title="${tr("Open {url}", { url })}"><span class="p">${portLabel(p)}</span></button><button type="button" role="menuitem" class="copy port-copy" data-copy="${url}" title="${tr("Copy link")}" aria-label="${tr("Copy link")}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${PH.copy}"/></svg></button></div>`;
-  }).join("") + `<div class="port-foot"><button type="button" role="menuitem" data-ports="${esc(id)}">${tr("Change ports")}</button></div>`;
+    return html`<div class="port-item"><button type="button" role="menuitem" class="port-go" data-open="${url}" title="${tr("Open {url}", { url })}"><span class="p">${portLabel(p)}</span></button><button type="button" role="menuitem" class="copy port-copy" data-copy="${url}" title="${tr("Copy link")}" aria-label="${tr("Copy link")}"><svg viewBox="0 0 256 256" aria-hidden="true"><path d="${raw(PH.copy)}"/></svg></button></div>`;
+  }).join("") + html`<div class="port-foot"><button type="button" role="menuitem" data-ports="${id}">${tr("Change ports")}</button></div>`;
   menu.opener = anchor.querySelector?.(".port-more") || anchor;
   menu.opener.setAttribute("aria-expanded", "true");
   document.body.append(menu);
@@ -7013,7 +7035,7 @@ function showMenu(button, items) {
   const menu = document.createElement("div");
   menu.className = "menu";
   menu.setAttribute("role", "menu");
-  menu.innerHTML = items.map(([label, attrs, cls]) => `<button role="menuitem" class="${cls || ""}" ${attrs}>${label}</button>`).join("");
+  menu.innerHTML = items.map(([label, attrs, cls]) => html`<button role="menuitem" class="${cls || ""}" ${raw(attrs)}>${label}</button>`).join("");
   menu.opener = button;
   document.body.append(menu);
   // The text size zooms the page, so the button's place on screen and the
@@ -7146,7 +7168,7 @@ function envInput(ev) {
     return;
   }
   r.className = `env-r ${row.ok == null ? (row.k || row.v ? "new" : "") : row.k !== row.ok || row.v !== row.ov ? "chg" : ""}`;
-  $("env-chg").innerHTML = envNote(d.env);
+  $("env-chg").innerHTML = html`${envNote(d.env)}`;
 }
 /* Pasting lines (a .env file) into a name fills one row each. */
 function envPaste(ev) {
@@ -7174,11 +7196,11 @@ function envApply() {
     ...c.del.map((r) => `<span class="d">- ${esc(r.ok)}=${esc(r.ov)}</span>`)].join("");
   const scrim = document.createElement("div");
   scrim.className = "scrim";
-  scrim.innerHTML = `<div class="dialog alert" role="dialog" aria-modal="true">${alertIco("info")}<h3>${up ? tr("Restart {name} with the new environment?", { name: esc(name) }) : tr("Save {name}'s new environment?", { name: esc(name) })}</h3>
-    <div class="env-diff">${diff}</div>
-    <div class="keeps"><span>${tr("<b>Kept:</b> the container itself, its files, image, ports, volumes, network and restart policy.")}</span>
-      ${up ? `<span class="warn">${tr("It restarts, so open connections drop.")}</span>` : `<span>${tr("It takes effect when it next starts.")}</span>`}
-      ${compose ? `<span class="warn">${tr("Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.", { project: esc(compose), cmd: `<span class="mono">docker compose up</span>` })}</span>` : ""}</div>
+  scrim.innerHTML = html`<div class="dialog alert" role="dialog" aria-modal="true">${raw(alertIco("info"))}<h3>${up ? tr("Restart {name} with the new environment?", { name }) : tr("Save {name}'s new environment?", { name })}</h3>
+    <div class="env-diff">${raw(diff)}</div>
+    <div class="keeps"><span>${raw(tr("<b>Kept:</b> the container itself, its files, image, ports, volumes, network and restart policy."))}</span>
+      ${up ? raw(`<span class="warn">${tr("It restarts, so open connections drop.")}</span>`) : raw(`<span>${tr("It takes effect when it next starts.")}</span>`)}
+      ${compose ? raw(`<span class="warn">${tr("Compose project {project} made it: {cmd} puts back what the compose file says, so change it there too.", { project: esc(compose), cmd: `<span class="mono">docker compose up</span>` })}</span>`) : ""}</div>
     <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Back to editing")}</button> <button class="btn primary" data-go>${up ? tr("Restart") : tr("Save")}</button></span></div></div>`;
   document.body.append(scrim);
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
@@ -7212,11 +7234,11 @@ function openPorts(id) {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
   const draw = () => {
-    scrim.innerHTML = `<form class="dialog" id="ports-form">
-      <h3>${tr("Ports for {name}", { name: esc(name) })}</h3>
-      <p>${tr("Port on your {host} (localhost) → port inside the container. Leave the {host} side empty to pick a free one.", { host: tr(HOST) })}${c.State === "running" ? ` ${tr("The container keeps running.")}` : ""}</p>
+    scrim.innerHTML = html`<form class="dialog" id="ports-form">
+      <h3>${tr("Ports for {name}", { name })}</h3>
+      <p>${tr("Port on your {host} (localhost) → port inside the container. Leave the {host} side empty to pick a free one.", { host: tr(HOST) })}${c.State === "running" ? " " + tr("The container keeps running.") : ""}</p>
       <div class="port-head"><span>${tr(HOST)}</span><span></span><span>${tr("Container")}</span><span>${tr("Protocol")}</span><span></span></div>
-      ${rows.map(row).join("")}
+      ${raw(rows.map(row).join(""))}
       <div class="row-end"><button class="btn sm" type="button" id="ports-add">${tr("Add port")}</button>
         <span><button class="btn" type="button" id="ports-cancel">${tr("Cancel")}</button> <button class="btn primary" type="submit">${tr("Save")}</button></span></div>
     </form>`;
@@ -7318,7 +7340,7 @@ function runBtn(name) {
 function confirmRemove(title, note, label, go, kind = "danger") {
   const scrim = document.createElement("div");
   scrim.className = "scrim";
-  scrim.innerHTML = `<div class="dialog alert" role="alertdialog" aria-modal="true">${alertIco(/^(Remove|Delete|Clear)/.test(label) || [tr("Remove"), tr("Delete"), tr("Clear")].some((w) => w && label.startsWith(w)) ? "remove" : "warn")}<h3>${title}</h3>${note ? `<p>${note}</p>` : ""}
+  scrim.innerHTML = html`<div class="dialog alert" role="alertdialog" aria-modal="true">${raw(alertIco(/^(Remove|Delete|Clear)/.test(label) || [tr("Remove"), tr("Delete"), tr("Clear")].some((w) => w && label.startsWith(w)) ? "remove" : "warn"))}<h3>${raw(title)}</h3>${note ? raw(`<p>${note}</p>`) : ""}
     <div class="row-end"><span></span><span><button class="btn" data-close>${tr("Cancel")}</button> <button class="btn ${kind}" data-go>${tr(label)}</button></span></div></div>`;
   document.body.append(scrim);
   const close = () => { scrim.remove(); document.removeEventListener("keydown", onKey); };
@@ -12155,8 +12177,8 @@ function acGithub() {
 function acMenu(btn) {
   const a = sh.account || {}, live = [...sh.items.values()].filter((x) => x.state !== "ended").length;
   showMenu(btn, [
-    [`<b>${esc(a.login || "Kiri Share")}</b><span>Kiri Share · ${tr("personal account")}</span>`, "disabled", "tm-who"],
-    [tr("Kiri Share links") + (live ? ` <span class="muted">${live}</span>` : ""), 'data-tm="sharelinks"', "tm-sep"],
+    [raw(`<b>${esc(a.login || "Kiri Share")}</b><span>Kiri Share · ${tr("personal account")}</span>`), "disabled", "tm-who"],
+    [raw(tr("Kiri Share links") + (live ? ` <span class="muted">${live}</span>` : "")), 'data-tm="sharelinks"', "tm-sep"],
     [tr("Sign out"), 'data-tm="shareout"', "danger tm-sep"]]);
 }
 // Whether this click lands while the account's menu is open (closed by then): a second click shuts it.
