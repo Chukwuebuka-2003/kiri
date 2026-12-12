@@ -85,6 +85,32 @@ pub fn run(exe: &CStr, argv: *const *const libc::c_char, envp: *const *const lib
     }
 }
 
+/// A CRI pod's holder (`run_flags::PAUSE`), what the `pause` image does:
+/// sleeps holding the pod's namespaces, reaps what is re-parented to it
+/// (it is PID 1 when the pod shares its PID namespace), and exits on
+/// SIGINT or SIGTERM. Every signal is blocked and taken here, so none can
+/// end it some other way except SIGKILL.
+pub fn pause() -> ! {
+    // SAFETY: signal-mask calls on local sets and non-blocking waitpid, in
+    // the single-threaded child; it only sleeps or exits.
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        libc::sigprocmask(libc::SIG_SETMASK, &all, std::ptr::null_mut());
+        loop {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            match libc::sigwaitinfo(&all, &mut info) {
+                libc::SIGINT | libc::SIGTERM => libc::_exit(0),
+                libc::SIGCHLD => {
+                    let mut status = 0;
+                    while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Reaps every exited child; the program's exit status once it has gone.
 fn reap(child: libc::pid_t) -> Option<i32> {
     let mut code = None;

@@ -393,6 +393,8 @@ jobs:
         run: sudo --preserve-env=KIRI_TEST_STRICT,KIRI_TEST_REGISTRY bash tests/e2e.sh
       - name: tests/stress.sh
         run: sudo --preserve-env=KIRI_TEST_REGISTRY bash tests/stress.sh
+      - name: CRI conformance (critest v1.37.0)
+        run: sudo bash tests/cri/critest.sh
       - name: The engine's log
         if: failure()
         run: sudo journalctl -u kiri --no-pager | tail -n 300

@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 /// The HostConfig keys kept with a container.
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 17] = [
     "Ulimits",
     "Sysctls",
     "Devices",
@@ -18,6 +18,13 @@ const KEYS: [&str; 10] = [
     "CgroupnsMode",
     "IpcMode",
     "UTSMode",
+    "CgroupParent",
+    "CriLog",
+    "OomScoreAdj",
+    "CgroupUnified",
+    "SupplementalGroupsPolicy",
+    "UsernsMap",
+    "UsernsJoin",
 ];
 
 /// Docker's default `MaskedPaths` and `ReadonlyPaths`, as inspect shows them.
@@ -109,6 +116,21 @@ pub fn inspect(opts: &Value, key: &str) -> Value {
         (Value::Null, _) => Value::Null,
         (v, _) => v.clone(),
     }
+}
+
+/// `MaskedPaths` or `ReadonlyPaths` for a containerd or CRI container:
+/// Docker's defaults with `given` added, never fewer (a client's list adds
+/// to them; only a privileged container goes without).
+pub fn with_floor(key: &str, given: &[String]) -> Vec<String> {
+    let floor: &[&str] = if key == "MaskedPaths" { &MASKED } else { &READONLY };
+    let mut out: Vec<String> = floor.iter().map(|p| (*p).to_owned()).collect();
+    for p in given {
+        let clean = p.trim_end_matches('/');
+        if !clean.is_empty() && !out.iter().any(|o| o == clean) {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 /// `MaskedPaths` or `ReadonlyPaths` for inspect: empty for a privileged
@@ -278,6 +300,9 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
             _ => None,
         };
         let paths = paths.ok_or_else(|| format!("invalid {key}: each entry must be an absolute path"))?;
+        if paths.len() > 256 {
+            return Err(format!("{key}: at most 256 paths"));
+        }
         out.push(std::iter::once(kind).chain(paths).collect::<Vec<_>>().join("\t"));
     }
     match &opts["CgroupnsMode"] {
@@ -293,7 +318,213 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     if uts_host {
         out.push("uts\thost".to_owned());
     }
+    match &opts["CgroupParent"] {
+        Value::Null => {}
+        Value::String(s) if s.is_empty() => {}
+        Value::String(s) => {
+            let norm = normalize_cgroup_parent(s)?;
+            out.push(format!("cgroup_parent\t{norm}"));
+        }
+        other => return Err(format!("invalid CgroupParent: {other}")),
+    }
+    match &opts["CriLog"] {
+        Value::Null => {}
+        Value::Object(m) => {
+            let root = m.get("root").and_then(Value::as_str).unwrap_or("");
+            let rel = m.get("rel").and_then(Value::as_str).unwrap_or("");
+            let dev = m.get("dev").and_then(Value::as_u64);
+            let ino = m.get("ino").and_then(Value::as_u64);
+            let (Some(dev), Some(ino)) = (dev, ino) else {
+                return Err("invalid CriLog: missing dev/ino".into());
+            };
+            if !root.starts_with('/')
+                || root.contains(['\t', '\n', '\0'])
+                || rel.is_empty()
+                || rel.starts_with('/')
+                || rel.contains(['\t', '\n', '\0'])
+                || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+            {
+                return Err("invalid CriLog path".into());
+            }
+            out.push(format!("cri_log\t{root}\t{dev}\t{ino}\t{rel}"));
+        }
+        other => return Err(format!("invalid CriLog: {other}")),
+    }
+    match &opts["OomScoreAdj"] {
+        Value::Null => {}
+        Value::Number(n) => {
+            let Some(adj) = n.as_i64() else {
+                return Err(format!("invalid OomScoreAdj: {n}"));
+            };
+            if !(-1000..=1000).contains(&adj) {
+                return Err(format!("OomScoreAdj {adj}: must be in [-1000, 1000]"));
+            }
+            out.push(format!("oom_score_adj\t{adj}"));
+        }
+        other => return Err(format!("invalid OomScoreAdj: {other}")),
+    }
+    match &opts["SupplementalGroupsPolicy"] {
+        Value::Null => {}
+        Value::String(p) if p == "merge" || p == "strict" => {
+            // Only Linux host nodes run the matching kiri-init directly;
+            // desktop VMs may boot an older prebuilt initrd.
+            #[cfg(target_os = "linux")]
+            out.push(format!("groups_policy\t{p}"));
+        }
+        other => return Err(format!("invalid SupplementalGroupsPolicy: {other}")),
+    }
+    match &opts["UsernsJoin"] {
+        Value::Null | Value::Bool(false) => {}
+        Value::Bool(true) => {
+            #[cfg(target_os = "linux")]
+            out.push("userns_join\t1".to_owned());
+        }
+        other => return Err(format!("invalid UsernsJoin: {other}")),
+    }
+    match &opts["UsernsMap"] {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (field, tag) in [("uids", "userns_uid"), ("gids", "userns_gid")] {
+                let Some(arr) = map.get(field).and_then(Value::as_array) else {
+                    return Err(format!("invalid UsernsMap.{field}: expected array"));
+                };
+                if arr.is_empty() || arr.len() > 340 {
+                    return Err(format!("invalid UsernsMap.{field}: length out of range"));
+                }
+                for entry in arr {
+                    let Some(triple) = entry.as_array().filter(|t| t.len() == 3) else {
+                        return Err(format!("invalid UsernsMap.{field} entry: {entry}"));
+                    };
+                    let (Some(c), Some(h), Some(l)) = (
+                        triple[0].as_u64().and_then(|v| u32::try_from(v).ok()),
+                        triple[1].as_u64().and_then(|v| u32::try_from(v).ok()),
+                        triple[2].as_u64().and_then(|v| u32::try_from(v).ok()),
+                    ) else {
+                        return Err(format!("invalid UsernsMap.{field} entry: {entry}"));
+                    };
+                    if l == 0 || c.checked_add(l).is_none() || h.checked_add(l).is_none() {
+                        return Err(format!("invalid UsernsMap.{field} range: {entry}"));
+                    }
+                    #[cfg(target_os = "linux")]
+                    out.push(format!("{tag}\t{c}\t{h}\t{l}"));
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = tag;
+                }
+            }
+        }
+        other => return Err(format!("invalid UsernsMap: {other}")),
+    }
+    match &opts["CgroupUnified"] {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (k, v) in map {
+                let Some(val) = v.as_str() else {
+                    return Err(format!("invalid CgroupUnified.{k}: expected string"));
+                };
+                if !is_allowed_unified(k, val) {
+                    return Err(format!("invalid CgroupUnified.{k}: {val:?}"));
+                }
+                // Only Linux host nodes run the matching kiri-init directly;
+                // desktop VMs may boot an older prebuilt initrd.
+                #[cfg(target_os = "linux")]
+                out.push(format!("cgroup_unified\t{k}\t{val}"));
+            }
+        }
+        other => return Err(format!("invalid CgroupUnified: {other}")),
+    }
     Ok(out)
+}
+
+/// Validates a Linux cgroup v2 `cpuset.cpus` or `cpuset.mems` list such as
+/// `"0"`, `"0-3"`, or `"0,2-3"`.
+pub fn valid_cpuset(val: &str) -> bool {
+    if val.is_empty() || val.len() > 256 {
+        return false;
+    }
+    for part in val.split(',') {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if a.is_empty()
+                || b.is_empty()
+                || !a.bytes().all(|c| c.is_ascii_digit())
+                || !b.bytes().all(|c| c.is_ascii_digit())
+            {
+                return false;
+            }
+            let (Ok(start), Ok(end)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
+        } else if !part.bytes().all(|c| c.is_ascii_digit()) || part.parse::<u32>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a cgroup v2 hugetlb page size token such as `"64KB"`, `"2MB"`, or `"1GB"`.
+pub fn valid_hugetlb_page_size(size: &str) -> bool {
+    if size.is_empty() || size.len() > 16 {
+        return false;
+    }
+    let Some(digits) = size
+        .strip_suffix("KB")
+        .or_else(|| size.strip_suffix("MB"))
+        .or_else(|| size.strip_suffix("GB"))
+    else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+/// Validates a cgroup v2 `hugetlb.<page_size>.max` key.
+pub fn valid_hugetlb_key(key: &str) -> bool {
+    key.strip_prefix("hugetlb.")
+        .and_then(|rest| rest.strip_suffix(".max"))
+        .is_some_and(valid_hugetlb_page_size)
+}
+
+pub fn is_allowed_unified(key: &str, val: &str) -> bool {
+    match key {
+        "memory.oom.group" => matches!(val, "0" | "1"),
+        "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" => val == "max" || val.parse::<u64>().is_ok(),
+        "cpu.weight" => val.parse::<u64>().is_ok_and(|w| (1..=10_000).contains(&w)),
+        "cpuset.cpus" | "cpuset.mems" => valid_cpuset(val),
+        k if valid_hugetlb_key(k) => val == "max" || val.parse::<u64>().is_ok(),
+        _ => false,
+    }
+}
+
+/// Validates and normalizes an absolute cgroupfs parent path (Piece 3f-1b):
+/// must start with `/`, stay strictly beneath `/sys/fs/cgroup` (no `.`, `..`,
+/// control characters, or bare root `/`), and fit within 512 bytes.
+pub fn normalize_cgroup_parent(raw: &str) -> Result<String, String> {
+    if !raw.starts_with('/') {
+        return Err(format!("cgroup_parent {raw:?}: must be an absolute path"));
+    }
+    if raw.len() > 512 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("cgroup_parent {raw:?}: invalid characters or too long"));
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!("cgroup_parent {raw:?}: relative segment not allowed"));
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return Err(format!("cgroup_parent {raw:?}: root cgroup '/' is not allowed"));
+    }
+    Ok(format!("/{}", segs.join("/")))
 }
 
 /// A list of strings, or one string, as the API sends either.
@@ -477,6 +708,18 @@ mod tests {
     }
 
     #[test]
+    fn masked_and_readonly_paths_add_to_the_floor() {
+        let masked = with_floor("MaskedPaths", &["/bin/ls".to_owned(), "/proc/kcore".to_owned()]);
+        assert_eq!(masked[..MASKED.len()], MASKED.map(str::to_owned));
+        assert_eq!(masked[MASKED.len()..], ["/bin/ls"]);
+        let readonly = with_floor("ReadonlyPaths", &["/tmp/".to_owned(), "/proc/sys".to_owned()]);
+        assert_eq!(readonly[READONLY.len()..], ["/tmp/"]);
+        for bad in ["relative", "/a/../etc", "/a\tb"] {
+            assert!(guest_lines(&json!({"MaskedPaths": [bad]}), false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn kept_for_inspect() {
         let host = json!({"Ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}], "Memory": 5});
         let kept = from_host(&host);
@@ -583,5 +826,79 @@ mod tests {
         // A missing value is Docker's zero, as before.
         let opts = json!({"Ulimits": [{"Name": "core", "Hard": 0}]});
         assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t4\t0\t0", "rlimit\t7\t1048576\t1048576"]);
+    }
+
+    #[test]
+    fn cgroup_parent_validation_and_guest_line() {
+        assert_eq!(normalize_cgroup_parent("/kiri-pods").unwrap(), "/kiri-pods");
+        assert_eq!(normalize_cgroup_parent("/kubepods//burstable/pod1/").unwrap(), "/kubepods/burstable/pod1");
+        for bad in ["", "/", "///", "kubepods/p1", "/kubepods/../etc", "/kubepods/./p1", "/a\tb", "/a\nb"] {
+            assert!(normalize_cgroup_parent(bad).is_err(), "{bad:?}");
+        }
+        let long = format!("/{}", "a".repeat(520));
+        assert!(normalize_cgroup_parent(&long).is_err());
+
+        let kept = from_host(&json!({"CgroupParent": "/kubepods/pod1/"}));
+        assert_eq!(guest_lines(&kept, false).unwrap()[1..], ["cgroup_parent\t/kubepods/pod1"]);
+        assert_eq!(guest_lines(&from_host(&json!({"CgroupParent": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
+        assert!(guest_lines(&from_host(&json!({"CgroupParent": "../escape"})), false).is_err());
+        assert!(guest_lines(&from_host(&json!({"CgroupParent": 42})), false).is_err());
+    }
+
+    #[test]
+    fn supplemental_groups_policy_cpuset_and_hugetlb() {
+        for ok in ["0", "0-3", "0,2-3,7"] {
+            assert!(valid_cpuset(ok), "{ok:?}");
+        }
+        for bad in ["", "3-1", "0,", ",0", "0-1-2", "abc", "0 1"] {
+            assert!(!valid_cpuset(bad), "{bad:?}");
+        }
+        for ok in ["hugetlb.64KB.max", "hugetlb.2MB.max", "hugetlb.1GB.max"] {
+            assert!(valid_hugetlb_key(ok), "{ok:?}");
+        }
+        for bad in ["hugetlb.2MB.current", "hugetlb.0MB.max", "hugetlb.2Mi.max", "hugetlb..max"] {
+            assert!(!valid_hugetlb_key(bad), "{bad:?}");
+        }
+        assert!(is_allowed_unified("cpuset.cpus", "0-1"));
+        assert!(is_allowed_unified("cpuset.mems", "0"));
+        assert!(is_allowed_unified("hugetlb.2MB.max", "2097152"));
+        assert!(is_allowed_unified("hugetlb.1GB.max", "max"));
+        assert!(!is_allowed_unified("cpuset.cpus", "2-1"));
+        assert!(!is_allowed_unified("hugetlb.2MB.max", "-1"));
+
+        let strict = from_host(&json!({
+            "SupplementalGroupsPolicy": "strict",
+            "CgroupUnified": {"cpuset.cpus": "0-1", "hugetlb.2MB.max": "0"}
+        }));
+        let lines = guest_lines(&strict, false).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(lines.contains(&"groups_policy\tstrict".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"cgroup_unified\tcpuset.cpus\t0-1".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"cgroup_unified\thugetlb.2MB.max\t0".to_owned()), "{lines:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = lines;
+        assert!(guest_lines(&from_host(&json!({"SupplementalGroupsPolicy": "bogus"})), false).is_err());
+
+        // UsernsMap and UsernsJoin validation and Linux guest lines.
+        let un_opts = from_host(&json!({
+            "UsernsMap": {
+                "uids": [[0, 65536, 65536]],
+                "gids": [[0, 65536, 65536]]
+            },
+            "UsernsJoin": true
+        }));
+        let lines = guest_lines(&un_opts, false).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(lines.contains(&"userns_uid\t0\t65536\t65536".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"userns_gid\t0\t65536\t65536".to_owned()), "{lines:?}");
+            assert!(lines.contains(&"userns_join\t1".to_owned()), "{lines:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = lines;
+        assert!(guest_lines(&from_host(&json!({"UsernsMap": {"uids": [], "gids": []}})), false).is_err());
+        assert!(guest_lines(&from_host(&json!({"UsernsJoin": "yes"})), false).is_err());
     }
 }

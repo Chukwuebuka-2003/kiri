@@ -221,9 +221,33 @@ pub fn compile(rules: &[(Vec<Cond>, u32)], budget: &mut usize, pool: &mut u64) -
     if rules.len() > *budget {
         return Err(Fail::TooLarge);
     }
+    if *pool == 0 {
+        let mut left = *budget;
+        let out = slots(rules, Vec::new(), &HashSet::new(), &mut left);
+        if out.is_ok() {
+            *budget = left;
+        }
+        return out;
+    }
     let mut db = Db::with_pool(*pool);
+    let mut pool_exhausted = false;
     for (i, (conds, action)) in rules.iter().enumerate() {
-        db.add(i, *action, conds).map_err(|()| Fail::Conflict)?;
+        if db.add(i, *action, conds).is_err() {
+            if db.spent() && db.pool() == 0 {
+                pool_exhausted = true;
+                break;
+            }
+            return Err(Fail::Conflict);
+        }
+    }
+    *pool = db.pool();
+    if pool_exhausted {
+        let mut left = *budget;
+        let out = slots(rules, Vec::new(), &HashSet::new(), &mut left);
+        if out.is_ok() {
+            *budget = left;
+        }
+        return out;
     }
     #[cfg(test)]
     if RAW.with(|r| r.get()) {

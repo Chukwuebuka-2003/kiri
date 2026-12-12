@@ -267,6 +267,7 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
 
 /// `docker commit`: the container's writable layer on top of its image.
 pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
+    let _gc = engine.gc.job();
     let key = req.query("container").unwrap_or_default();
     let (id, spec, running, own_layers) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running, c.layers.clone()))?;
     let (base, cfg_pin, _base_layer_pins) = engine

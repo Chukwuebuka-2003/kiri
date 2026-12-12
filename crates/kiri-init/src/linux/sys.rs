@@ -14,6 +14,78 @@ pub fn boottime_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// Sets the calling thread's `/proc/<pid>/comm` (truncated to 15 bytes by the kernel).
+pub fn set_proc_name(name: &CStr) {
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0);
+    }
+}
+
+/// Opens a `pidfd` for `pid` (Linux 5.3+; returned descriptor is `O_CLOEXEC`).
+/// Preserves the raw OS errno (such as `ESRCH`) for callers.
+pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    if pid == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pidfd_open: pid 0"));
+    }
+    // SAFETY: `SYS_pidfd_open(pid, 0)` takes no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh open descriptor owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Sends `sig` to the process referenced by `pidfd` (Linux 5.1+).
+/// Preserves the raw OS errno (such as `ESRCH`) for callers.
+pub fn pidfd_send_signal(pidfd: RawFd, sig: libc::c_int) -> io::Result<()> {
+    // SAFETY: null `siginfo_t` pointer is explicitly valid for `pidfd_send_signal`.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd, sig, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether the process referenced by `pidfd` has NOT yet exited (polling a
+/// pidfd returns `POLLIN` as soon as the process exits).
+pub fn pidfd_is_alive(pidfd: RawFd) -> bool {
+    let mut pfd = libc::pollfd { fd: pidfd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: valid single `pollfd` with zero timeout.
+    let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+    r == 0
+}
+
+/// Async-signal-safe helper for a post-fork child: closes every descriptor
+/// `>= min_fd` except `keep` (if `keep >= 0`), using `close_range(2)` on
+/// Linux 5.9+ with a bounded loop fallback.
+pub unsafe fn close_fds_from(min_fd: RawFd, keep: RawFd, max_fd_fallback: RawFd) {
+    let min = min_fd.max(0) as libc::c_uint;
+    // SAFETY: raw `SYS_close_range` syscall (no heap allocations).
+    let close_range_ok = unsafe {
+        if keep >= min_fd {
+            let r1 = if keep > min_fd {
+                libc::syscall(libc::SYS_close_range, min, (keep - 1) as libc::c_uint, 0 as libc::c_uint)
+            } else {
+                0
+            };
+            let r2 = libc::syscall(libc::SYS_close_range, (keep + 1) as libc::c_uint, u32::MAX, 0 as libc::c_uint);
+            r1 == 0 && r2 == 0
+        } else {
+            libc::syscall(libc::SYS_close_range, min, u32::MAX, 0 as libc::c_uint) == 0
+        }
+    };
+    if !close_range_ok {
+        for fd in min_fd.max(0)..max_fd_fallback {
+            if fd != keep {
+                // SAFETY: closing descriptors in a freshly forked child.
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+}
+
 pub fn check(ret: libc::c_long, what: &str) -> io::Result<libc::c_long> {
     if ret < 0 {
         let e = io::Error::last_os_error();
@@ -158,6 +230,74 @@ pub const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 pub const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
 pub const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
 pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
+pub const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+
+const OPEN_TREE_CLONE: libc::c_uint = 1;
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+const MOVE_MOUNT_T_SYMLINKS: libc::c_uint = 0x0000_0010;
+const AT_EMPTY_PATH: libc::c_uint = 0x1000;
+
+/// Creates an ID-mapped bind mount of `source` onto `target` attached to
+/// `userns_fd` using `open_tree(OPEN_TREE_CLONE)` + `mount_setattr(MOUNT_ATTR_IDMAP)`
+/// + `move_mount(2)` (Linux 5.12+).
+pub fn mount_idmap(source: &CStr, target: &CStr, userns_fd: RawFd, recursive: bool) -> io::Result<()> {
+    let ot_flags = OPEN_TREE_CLONE
+        | (libc::O_CLOEXEC as libc::c_uint)
+        | if recursive { libc::AT_RECURSIVE as libc::c_uint } else { 0 };
+    // SAFETY: `source` is a valid NUL-terminated path.
+    let tree_fd = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, source.as_ptr(), ot_flags) };
+    let tree_fd = check(tree_fd as _, &format!("open_tree {}", source.to_string_lossy()))?;
+    // SAFETY: `tree_fd` is a freshly opened detached mount tree fd.
+    let tree = unsafe { OwnedFd::from_raw_fd(tree_fd as RawFd) };
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP,
+        userns_fd: userns_fd as u64,
+        ..Default::default()
+    };
+    let sa_flags = AT_EMPTY_PATH | if recursive { libc::AT_RECURSIVE as libc::c_uint } else { 0 };
+    // SAFETY: `tree` is an open mount tree fd and `attr` is a valid `mount_attr`.
+    let mut ret = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            sa_flags,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if ret != 0 && recursive {
+        let e = io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
+            // Fall back to non-recursive ID-mapping when a nested submount does
+            // not support `MOUNT_ATTR_IDMAP`.
+            // SAFETY: same valid arguments without `AT_RECURSIVE`.
+            ret = unsafe {
+                libc::syscall(
+                    libc::SYS_mount_setattr,
+                    tree.as_raw_fd(),
+                    c"".as_ptr(),
+                    AT_EMPTY_PATH,
+                    &attr as *const MountAttr,
+                    std::mem::size_of::<MountAttr>(),
+                )
+            };
+        }
+    }
+    check(ret as _, &format!("mount_setattr(IDMAP) {}", source.to_string_lossy()))?;
+    // SAFETY: `tree` is a valid detached mount tree fd and `target` is a valid CStr.
+    let mret = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_SYMLINKS,
+        )
+    };
+    check(mret as _, &format!("move_mount {}", target.to_string_lossy())).map(drop)
+}
 
 /// Recursively sets `attr_set` mount attributes on `target` and every mount
 /// beneath it via `mount_setattr(2)`.
@@ -178,11 +318,15 @@ pub fn mount_setattr_recursive(target: &CStr, attr_set: u64) -> io::Result<()> {
     check(ret as _, &format!("mount_setattr {}", target.to_string_lossy())).map(drop)
 }
 
-/// Recursively sets `attr_set` mount attributes on the mount referenced by
-/// `fd` and every mount beneath it via `mount_setattr(2)` using
-/// `AT_EMPTY_PATH | AT_RECURSIVE` (no path lookup).
-pub fn mount_setattr_fd(fd: BorrowedFd<'_>, attr_set: u64) -> io::Result<()> {
+/// Sets `attr_set` mount attributes on the mount referenced by `fd` via
+/// `mount_setattr(2)` using `AT_EMPTY_PATH` (and `AT_RECURSIVE` when
+/// `recursive` is true, with no path lookup).
+pub fn mount_setattr_fd_opts(fd: BorrowedFd<'_>, attr_set: u64, recursive: bool) -> io::Result<()> {
     let attr = MountAttr { attr_set, ..Default::default() };
+    let mut flags = libc::AT_EMPTY_PATH as libc::c_uint;
+    if recursive {
+        flags |= libc::AT_RECURSIVE as libc::c_uint;
+    }
     // SAFETY: `fd` is a valid open descriptor, `c""` is NUL-terminated, and
     // `attr` is a valid `mount_attr` struct of the passed size.
     let ret = unsafe {
@@ -190,7 +334,7 @@ pub fn mount_setattr_fd(fd: BorrowedFd<'_>, attr_set: u64) -> io::Result<()> {
             libc::SYS_mount_setattr,
             fd.as_raw_fd(),
             c"".as_ptr(),
-            (libc::AT_EMPTY_PATH | libc::AT_RECURSIVE) as libc::c_uint,
+            flags,
             &attr as *const MountAttr,
             std::mem::size_of::<MountAttr>(),
         )
@@ -534,13 +678,18 @@ pub struct CloneArgs {
 }
 
 pub const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+/// Linux `<linux/sched.h>` `CLONE_PIDFD`: atomically return a pidfd for the child.
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
 
-/// A started child: its pid, and whether clone3 placed it in its cgroup.
+/// A started child: its pid, optional pidfd (when requested via `clone3_pidfd`),
+/// and whether clone3 placed it in its cgroup.
 pub struct Cloned {
     pub pid: libc::pid_t,
     /// False when the child was started with clone(2): the caller must move
     /// it into `CloneArgs::cgroup` itself before letting it run.
     pub into_cgroup: bool,
+    /// Pidfd obtained atomically via `CLONE_PIDFD` (or `pidfd_open` fallback).
+    pub pidfd: Option<OwnedFd>,
 }
 
 /// Whether clone3 is unavailable rather than refusing this request: an old
@@ -559,7 +708,7 @@ fn clone3_unavailable(errno: Option<i32>) -> bool {
 /// would be rooted at the agent's cgroup. The caller unshares it after
 /// moving the child.
 fn clone_flags(args: &CloneArgs) -> libc::c_ulong {
-    ((args.flags & 0xffff_ffff & !(libc::CLONE_NEWCGROUP as u64)) | (args.exit_signal & 0xff)) as libc::c_ulong
+    ((args.flags & 0xffff_ffff & !(libc::CLONE_NEWCGROUP as u64) & !CLONE_PIDFD) | (args.exit_signal & 0xff)) as libc::c_ulong
 }
 
 /// Like fork(), but straight into new namespaces and a cgroup. Returns 0 in
@@ -591,7 +740,7 @@ pub unsafe fn clone3(args: &CloneArgs) -> io::Result<Cloned> {
         if ret > 0 {
             CLONE3_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
         }
-        return Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: true });
+        return Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: true, pidfd: None });
     }
     let e = io::Error::last_os_error();
     if !clone3_unavailable(e.raw_os_error()) {
@@ -610,7 +759,30 @@ pub unsafe fn clone3(args: &CloneArgs) -> io::Result<Cloned> {
         let e = io::Error::last_os_error();
         return Err(io::Error::new(e.kind(), format!("clone: {e}")));
     }
-    Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: false })
+    Ok(Cloned { pid: ret as libc::pid_t, into_cgroup: false, pidfd: None })
+}
+
+/// Like [`clone3`], but sets `CLONE_PIDFD` so the parent atomically receives
+/// a pidfd for the child (falling back to `pidfd_open(2)` if `clone(2)` was
+/// used).
+///
+/// # Safety
+/// Same single-threaded precondition as [`clone3`].
+pub unsafe fn clone3_pidfd(args: &mut CloneArgs) -> io::Result<Cloned> {
+    let mut raw_pidfd: RawFd = -1;
+    args.flags |= CLONE_PIDFD;
+    args.pidfd = (&mut raw_pidfd as *mut RawFd) as u64;
+    // SAFETY: caller upholds single-threadedness; `raw_pidfd` lives until syscall returns.
+    let mut cloned = unsafe { clone3(args) }?;
+    if cloned.pid > 0 {
+        if cloned.into_cgroup && raw_pidfd >= 0 {
+            // SAFETY: `clone3(CLONE_PIDFD)` wrote a fresh O_CLOEXEC fd into `raw_pidfd`.
+            cloned.pidfd = Some(unsafe { OwnedFd::from_raw_fd(raw_pidfd) });
+        } else {
+            cloned.pidfd = pidfd_open(cloned.pid as u32).ok();
+        }
+    }
+    Ok(cloned)
 }
 
 /// Makes this thread's namespace view like `unshare(2)`: a new cgroup
@@ -684,7 +856,8 @@ pub fn cwd_inside_root() -> bool {
 pub fn child_fail(fd: RawFd, what: &str, err: io::Error) -> ! {
     let body = if what.is_empty() { err.to_string() } else { format!("{what}: {err}") };
     let msg = format!("kiri: cannot start container: {}\n", one_line(&body));
-    // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
+    report(&msg);
+    // SAFETY: writing a valid buffer to descriptors we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
         libc::_exit(127)
@@ -709,6 +882,7 @@ pub const CANNOT_START_PROCESS: &str = "unable to start container process: ";
 /// child between clone and exec.
 pub fn child_refuse(fd: RawFd, code: i32, why: &str, fallback: RawFd) -> ! {
     let msg = format!("{START_REFUSED}{}\n", one_line(why));
+    report(&msg);
     // SAFETY: writing a valid buffer to descriptors we hold, then exiting.
     unsafe {
         if libc::write(fd, msg.as_ptr().cast(), msg.len()) < 0 && fallback != fd {
@@ -732,6 +906,7 @@ pub fn exec_fail(fd: RawFd, exe: &CStr, err: io::Error, init: bool) -> ! {
     // runc reports what it refuses before the start as the daemon's error,
     // and a failed exec after it on the container's stderr, as is.
     let msg = if code == 255 { format!("{why}\n") } else { format!("kiri: cannot start container: {}\n", one_line(&why)) };
+    report(&msg);
     // SAFETY: writing a valid buffer to a descriptor we hold, then exiting.
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
@@ -751,6 +926,21 @@ pub fn step_start_fail(fd: RawFd, why: &str) -> ! {
     unsafe {
         libc::write(fd, msg.as_ptr().cast(), msg.len());
         libc::_exit(127)
+    }
+}
+
+/// In a child between clone and exec (`run_flags::REPORT`): where the
+/// agent waits to hear why the start failed, or -1. Each child has its own
+/// copy of this, set right after clone.
+pub static REPORT_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// A start failure's message, also to the agent's report pipe when it
+/// waits for one (`REPORT_FD`). Only for the child between clone and exec.
+fn report(msg: &str) {
+    let fd = REPORT_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: writing a valid buffer to a descriptor this child holds.
+        unsafe { libc::write(fd, msg.as_ptr().cast(), msg.len()) };
     }
 }
 

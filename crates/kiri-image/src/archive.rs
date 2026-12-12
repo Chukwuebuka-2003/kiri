@@ -712,6 +712,10 @@ fn format_media_type(format: crate::diffid::LayerFormat) -> &'static str {
 }
 
 /// What kind of tar a layer file is, from its first bytes.
+pub fn layer_media_type(path: &std::path::Path) -> io::Result<&'static str> {
+    media_type_of(path)
+}
+
 fn media_type_of(path: &std::path::Path) -> io::Result<&'static str> {
     Ok(format_media_type(crate::diffid::sniff(path)?))
 }

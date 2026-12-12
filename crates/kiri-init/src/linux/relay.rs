@@ -604,8 +604,22 @@ fn dial_host(port: u32) -> io::Result<OwnedFd> {
 }
 
 impl Relay {
+    /// A client relayed to the host's vsock `port`, after a first `header`
+    /// the host reads before the client's bytes.
+    pub fn to_host(client: OwnedFd, port: u32, header: &[u8]) -> Relay {
+        let Ok(host) = dial_host(port) else { return Relay::dead_one(client) };
+        // SAFETY: a short write to a just-connected stream; its buffer is empty.
+        if unsafe { libc::write(host.as_raw_fd(), header.as_ptr().cast(), header.len()) } != header.len() as isize {
+            return Relay::dead_one(client);
+        }
+        if sys::set_nonblocking(host.as_raw_fd()).is_err() {
+            return Relay::dead_one(client);
+        }
+        Relay { host, target: Some(client), connected: true, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: false, udp: false, framed: false }
+    }
+
     /// A relay that only exists to close `fd` on the next sweep.
-    fn dead_one(fd: OwnedFd) -> Relay {
+    pub fn dead_one(fd: OwnedFd) -> Relay {
         Relay { host: fd, target: None, connected: false, header: Vec::new(), up: Pipe::new(), down: Pipe::new(), dead: true, udp: false, framed: false }
     }
 }
@@ -725,20 +739,26 @@ pub const ENGINE_SOCK: &str = "/run/host-services/docker.sock";
 pub const ENGINE_VSOCK_PORT: u32 = 1036;
 
 pub fn listen_engine() -> io::Result<OwnedFd> {
+    listen_unix(ENGINE_SOCK)
+}
+
+/// A listening unix socket at `path` (in /run/host-services) for containers
+/// that are given it: 0660, root in a container that mounts it.
+pub fn listen_unix(path: &str) -> io::Result<OwnedFd> {
     std::fs::create_dir_all("/run/host-services")?;
-    let _ = std::fs::remove_file(ENGINE_SOCK);
+    let _ = std::fs::remove_file(path);
     // SAFETY: plain unix socket setup; the fd is owned immediately.
     unsafe {
         let fd = sys::check(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) as _, "socket")?;
         let sock = OwnedFd::from_raw_fd(fd as RawFd);
         let mut a: libc::sockaddr_un = std::mem::zeroed();
         a.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (d, s) in a.sun_path.iter_mut().zip(ENGINE_SOCK.bytes()) {
+        for (d, s) in a.sun_path.iter_mut().zip(path.bytes()) {
             *d = s as libc::c_char;
         }
         sys::check(libc::bind(sock.as_raw_fd(), (&a as *const libc::sockaddr_un).cast(), std::mem::size_of::<libc::sockaddr_un>() as u32) as _, "bind")?;
         // root in a container that was given it, as Docker's root:docker 0660.
-        let path = std::ffi::CString::new(ENGINE_SOCK).expect("no NUL");
+        let path = std::ffi::CString::new(path).map_err(|_| io::Error::other("NUL in path"))?;
         libc::chmod(path.as_ptr(), 0o660);
         sys::check(libc::listen(sock.as_raw_fd(), 64) as _, "listen")?;
         Ok(sock)

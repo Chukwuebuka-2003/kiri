@@ -36,12 +36,12 @@ fn find_in(dirs: &[&Path], name: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-fn find_tool(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_tool(name: &str) -> Option<PathBuf> {
     let dirs: Vec<&Path> = SYSTEM_DIRS.iter().map(Path::new).collect();
     find_in(&dirs, name)
 }
 
-fn tool_cmd(program: &Path) -> Command {
+pub(crate) fn tool_cmd(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear().env("PATH", SAFE_PATH).env("LC_ALL", "C");
     cmd
@@ -191,7 +191,7 @@ fn answers() -> bool {
     UnixStream::connect(SOCKET).is_ok()
 }
 
-fn must(cmd: &mut Command, what: &str) -> io::Result<()> {
+pub(crate) fn must(cmd: &mut Command, what: &str) -> io::Result<()> {
     let status = cmd.status().map_err(|e| io::Error::other(format!("{what}: {e}")))?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("{what} failed ({status})"))) }
 }

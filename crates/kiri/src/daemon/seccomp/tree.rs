@@ -119,17 +119,29 @@ struct Fresh {
 const FUEL: u64 = 2_000_000;
 
 /// One call's rule tree.
-#[derive(Default)]
 pub struct Db {
     fuel: Cell<u64>,
     spent: Cell<bool>,
-    /// Steps `order` may still take, for the whole profile.
+    /// Steps `add` and `order` may still take, for the whole profile.
     pool: Cell<u64>,
     nodes: Vec<Node>,
     /// The tree (`state->sx->chains`).
     chains: Option<usize>,
     /// Whether a rule has been added.
     started: bool,
+}
+
+impl Default for Db {
+    fn default() -> Self {
+        Self {
+            fuel: Cell::new(0),
+            spent: Cell::new(false),
+            pool: Cell::new(FUEL),
+            nodes: Vec::new(),
+            chains: None,
+            started: false,
+        }
+    }
 }
 
 fn arg_priority(n: &Node) -> u32 {
@@ -735,6 +747,11 @@ impl Db {
         self.pool.get()
     }
 
+    /// Whether `add` stopped because fuel/pool ran out.
+    pub fn spent(&self) -> bool {
+        self.spent.get()
+    }
+
     /// `db_rule_add` for one rule of this call; `conds` are in argument order
     /// and name each argument once (the caller splits a rule that does, as
     /// runc does). Err is EEXIST, or a tree libseccomp would never finish.
@@ -747,7 +764,8 @@ impl Db {
             return Ok(());
         }
         let mut rm_flag = false;
-        self.fuel.set(FUEL);
+        let start = self.pool.get().min(FUEL);
+        self.fuel.set(start);
         let result = loop {
             if !self.tick() {
                 break Err(());
@@ -773,6 +791,7 @@ impl Db {
             self.tree_put(&mut new.chains);
             break r;
         };
+        self.pool.set(self.pool.get().saturating_sub(start - self.fuel.get()));
         if self.spent.get() {
             return Err(());
         }

@@ -66,14 +66,48 @@ fn valid_ident(val: &str) -> bool {
         && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn valid_cat(tok: &str) -> bool {
+    let parse_one = |s: &str| -> Option<u16> {
+        let digits = s.strip_prefix('c')?;
+        if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u16 = digits.parse().ok()?;
+        (n < 1024).then_some(n)
+    };
+    match tok.split_once('.') {
+        None => parse_one(tok).is_some(),
+        Some((a, b)) => match (parse_one(a), parse_one(b)) {
+            (Some(lo), Some(hi)) => lo <= hi,
+            _ => false,
+        },
+    }
+}
+
+fn valid_mls_half(half: &str) -> bool {
+    let (sens, cats) = match half.split_once(':') {
+        Some((s, c)) => (s, Some(c)),
+        None => (half, None),
+    };
+    let Some(s_digits) = sens.strip_prefix('s') else { return false };
+    if s_digits.is_empty() || s_digits.len() > 5 || !s_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match cats {
+        None => true,
+        Some(c) if c.is_empty() => false,
+        Some(c) => c.split(',').all(valid_cat),
+    }
+}
+
 fn valid_level(val: &str) -> bool {
-    !val.is_empty()
-        && val.len() <= 128
-        && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'-'))
-        && !val.starts_with([':', ',', '-'])
-        && !val.ends_with([':', ',', '-'])
-        && !val.split(':').any(str::is_empty)
-        && !val.split(',').any(str::is_empty)
+    if val.is_empty() || val.len() > 128 {
+        return false;
+    }
+    match val.split_once('-') {
+        None => valid_mls_half(val),
+        Some((lo, hi)) => !hi.contains('-') && valid_mls_half(lo) && valid_mls_half(hi),
+    }
 }
 
 /// Validates a full four-field SELinux context (`user:role:type:level`) before
@@ -115,16 +149,70 @@ pub fn append_context(opts: &str, label: Option<&str>) -> String {
     }
 }
 
-/// Whether SELinux is currently mounted and in enforcing mode (`1`) on `/sys/fs/selinux`.
-pub fn is_enforcing() -> bool {
+/// Whether SELinux selinuxfs is mounted on `/sys/fs/selinux`.
+pub fn is_mounted() -> bool {
     let Ok(c) = CString::new("/sys/fs/selinux") else { return false };
     // SAFETY: `st` is zeroed plain data and `c` is a valid C string.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: statfs writes into `st`.
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 || st.f_type as i64 != SELINUX_MAGIC {
+    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type as i64 == SELINUX_MAGIC }
+}
+
+/// Whether SELinux is currently mounted and in enforcing mode (`1`) on `/sys/fs/selinux`.
+pub fn is_enforcing() -> bool {
+    if !is_mounted() {
         return false;
     }
     fs::read_to_string("/sys/fs/selinux/enforce").is_ok_and(|s| s.trim() == "1")
+}
+
+/// Default read-only container image layer label from `container-selinux`.
+pub const RO_LAYER_LABEL: &str = "system_u:object_r:container_ro_file_t:s0";
+
+/// Ensures an unpacked overlayfs lower-layer directory carries `container_ro_file_t`
+/// when SELinux is active, so confined `container_t` processes can read and map
+/// shared libraries from `/var/lib/kiri/layers` even when `container-selinux`
+/// does not ship an fcontext rule for `/var/lib/kiri`. Fast-paths with a single
+/// `lgetxattr` when the directory already holds the label.
+pub fn ensure_ro_layer_label(path: &Path) {
+    if !is_mounted() {
+        return;
+    }
+    let Ok(path_c) = sys::cstr(path) else { return };
+    let mut buf = [0u8; 256];
+    // SAFETY: valid C strings and writable stack buffer.
+    let n = unsafe {
+        libc::lgetxattr(
+            path_c.as_ptr(),
+            XATTR_SELINUX.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n > 0 {
+        let end = (n as usize).min(buf.len());
+        let cur = std::str::from_utf8(&buf[..end]).unwrap_or("").trim_end_matches('\0');
+        if cur == RO_LAYER_LABEL || cur.split(':').nth(2) == Some("container_ro_file_t") {
+            return;
+        }
+    }
+    // Probe the layer root first; if the filesystem or container namespace
+    // denies writing SELinux xattrs, do not walk the entire tree on every start.
+    let Ok(label_c) = CString::new(RO_LAYER_LABEL) else { return };
+    // SAFETY: valid C strings for lsetxattr(2).
+    if unsafe {
+        libc::lsetxattr(
+            path_c.as_ptr(),
+            XATTR_SELINUX.as_ptr(),
+            label_c.as_ptr().cast(),
+            label_c.as_bytes_with_nul().len(),
+            0,
+        )
+    } != 0
+    {
+        return;
+    }
+    let _ = relabel_tree(path, RO_LAYER_LABEL);
 }
 
 /// Which procfs attribute file to write, and the context payload.
@@ -134,18 +222,71 @@ pub fn request(label: &str, now: bool) -> (&'static str, &[u8]) {
     if now { ("current", label.as_bytes()) } else { ("exec", label.as_bytes()) }
 }
 
+/// Opens a thread attribute file strictly inside procfs without crossing any
+/// mount boundary or following any symlink (blocks CVE-2025-52881 bind-mount
+/// redirection over `/proc/thread-self/attr/*`).
+fn open_proc_attr(rel: &str) -> io::Result<fs::File> {
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+
+    // SAFETY: open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC) is safe.
+    let pfd = unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if pfd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor.
+    let proc_dir = unsafe { OwnedFd::from_raw_fd(pfd) };
+    // SAFETY: fstatfs on a descriptor we own.
+    let pst = unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::fstatfs(proc_dir.as_raw_fd(), &mut st) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        st
+    };
+    #[allow(clippy::unnecessary_cast)]
+    if pst.f_type as i64 != PROC_SUPER_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "/proc is not procfs"));
+    }
+    let c_rel = CString::new(rel).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let how = OpenHow {
+        flags: (libc::O_WRONLY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    // SAFETY: openat2 with valid C string and OpenHow struct.
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, proc_dir.as_raw_fd(), c_rel.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor.
+    Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) })
+}
+
 /// Asks the kernel to transition this thread to `label` (see [`request`]).
-/// Verifies `PROC_SUPER_MAGIC` via `fstatfs` so a container mount over `/proc`
-/// cannot swallow the write and leave the process unconfined.
+/// Opens `{pid}/task/{tid}/attr/...` via `openat2(RESOLVE_BENEATH|RESOLVE_NO_XDEV|
+/// RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` and verifies `PROC_SUPER_MAGIC`
+/// so neither a volume nor a bind-mounted procfs file can redirect the write.
 pub fn apply(label: &str, now: bool) -> io::Result<()> {
     if !valid_context(label) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid SELinux context {label:?}")));
     }
     let (file, bytes) = request(label, now);
-    let mut f = match fs::OpenOptions::new().write(true).open(format!("/proc/thread-self/attr/selinux/{file}")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::OpenOptions::new().write(true).open(format!("/proc/thread-self/attr/{file}"))?
-        }
+    // SAFETY: getpid and gettid have no preconditions.
+    let pid = unsafe { libc::getpid() };
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    let mut f = match open_proc_attr(&format!("{pid}/task/{tid}/attr/selinux/{file}")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => open_proc_attr(&format!("{pid}/task/{tid}/attr/{file}"))?,
         r => r?,
     };
     // SAFETY: fstatfs fills a zeroed struct for a descriptor we own.
@@ -296,7 +437,7 @@ fn fsetxattr_if_needed(fd: RawFd, attr: &CStr, label: &str) -> io::Result<()> {
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::ENOENT) => Ok(()),
+        Some(libc::EOPNOTSUPP | libc::ENOENT | libc::EROFS) => Ok(()),
         _ => Err(e),
     }
 }
@@ -315,7 +456,7 @@ fn lsetxattr_if_needed(path: &CStr, attr: &CStr, label: &str, is_symlink: bool) 
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EOPNOTSUPP | libc::ENOENT) => Ok(()),
+        Some(libc::EOPNOTSUPP | libc::ENOENT | libc::EROFS) => Ok(()),
         Some(libc::EPERM) if is_symlink => Ok(()),
         _ => Err(e),
     }
@@ -369,7 +510,28 @@ pub fn relabel_tree_with(path: &Path, attr: &CStr, label: &str, root: &Path) -> 
     }
     check_relabel_path_in(path, root)?;
     let meta = fs::symlink_metadata(path)?;
-    let path_c = sys::cstr(path)?;
+    // When the top-level bind-mount source itself is a host symlink (e.g.
+    // `/tmp/link -> /tmp/dir`), resolve the mount source just as `mount(MS_BIND)`
+    // does and re-check the resolved target against forbidden roots, while still
+    // never following any symlinks *inside* the mounted tree.
+    let target_buf;
+    let (target, meta) = if meta.file_type().is_symlink() {
+        match fs::canonicalize(path) {
+            Ok(resolved) => {
+                check_relabel_path_in(&resolved, root)?;
+                let target_meta = fs::symlink_metadata(&resolved)?;
+                target_buf = resolved;
+                (target_buf.as_path(), target_meta)
+            }
+            Err(_) => {
+                let path_c = sys::cstr(path)?;
+                return lsetxattr_if_needed(&path_c, attr, label, true);
+            }
+        }
+    } else {
+        (path, meta)
+    };
+    let path_c = sys::cstr(target)?;
     if !meta.file_type().is_dir() {
         return lsetxattr_if_needed(&path_c, attr, label, meta.file_type().is_symlink());
     }
@@ -458,6 +620,9 @@ mod tests {
             "system_u:system_r:container t:s0",
             "system_u:system_r:container_t:s0\n",
             "system_u:system_r:container_t:s0,",
+            "system_u:system_r:svirt_lxc_net_t:s0,c4,c5",
+            "system_u:system_r:container_t:s0:c2000",
+            "system_u:system_r:container_t:s0:c10.c2",
         ] {
             assert!(!valid_context(bad), "{bad:?} must be rejected");
         }
@@ -603,7 +768,17 @@ mod tests {
             "symlink to outside directory must never be traversed during relabel_tree"
         );
 
-        // Top-level symlink pointing to a directory is not traversed either, and dangerous roots are refused.
+        // Top-level symlink pointing to an allowed directory relabels the target
+        // tree (matching `mount(MS_BIND)`), while symlinks to dangerous roots are refused.
+        let sym_target = fake_root.join("srv/sym_target");
+        fs::create_dir_all(&sym_target).unwrap();
+        fs::write(sym_target.join("flag.txt"), b"ok").unwrap();
+        let sym_mount = fake_root.join("srv/sym_mount");
+        symlink(&sym_target, &sym_mount).unwrap();
+        relabel_tree_with(&sym_mount, attr, container_lbl, &fake_root).unwrap();
+        assert_eq!(read_xattr(&sym_target, attr).as_deref(), Some(container_lbl));
+        assert_eq!(read_xattr(&sym_target.join("flag.txt"), attr).as_deref(), Some(container_lbl));
+
         fs::create_dir_all(fake_root.join("etc")).unwrap();
         symlink(fake_root.join("etc"), fake_root.join("srv/link_to_etc")).unwrap();
         assert_eq!(

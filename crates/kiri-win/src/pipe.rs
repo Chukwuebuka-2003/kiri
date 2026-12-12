@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_NOT_CONNECTED, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
@@ -20,11 +20,18 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
     PIPE_WAIT,
 };
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+/// How a pipe's data is framed: messages (the docker pipes) or bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Message,
+    Bytes,
+}
 
 #[derive(Debug)]
 pub struct Pipe {
@@ -45,9 +52,21 @@ impl Pipe {
     /// A new instance of `name`. `first` fails if another process already
     /// serves it (another kiri-win).
     pub fn create(name: &str, first: bool) -> io::Result<Pipe> {
+        Pipe::create_as(name, first, Mode::Message)
+    }
+
+    /// `create`, in either mode. Byte mode is for gRPC clients (containerd's
+    /// pipe): go-winio reads it as a plain byte stream, and HTTP/2 needs no
+    /// half-close, so the empty message that is EOF in message mode is not
+    /// wanted there.
+    pub fn create_as(name: &str, first: bool, mode: Mode) -> io::Result<Pipe> {
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
-        let mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let kind = match mode {
+            Mode::Message => PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+            Mode::Bytes => PIPE_TYPE_BYTE | PIPE_READMODE_BYTE,
+        };
+        let mode = kind | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
         // Grant access only to this user, SYSTEM and administrators (the
         // default descriptor also lets Everyone open a read-only connection).
         // 255 instances (the most Windows allows) bounds open connections; a
@@ -102,6 +121,54 @@ impl Pipe {
             unsafe { WaitNamedPipeW(wide.as_ptr(), 100) };
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name} stays busy")))
+    }
+
+    /// A byte-mode client connection to a pipe some program on this machine
+    /// serves (a containerd client's task stdio), only if that program runs
+    /// as this user: the daemon's dials (crates/kiri/src/bridge.rs) can then
+    /// reach nothing the user could not open themselves.
+    pub fn dial_own(name: &str) -> io::Result<Pipe> {
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with(r"\\.\pipe\") || name.len() <= 9 || name.len() > 256 || name.contains(['\0', '\n', '/']) || name[9..].contains("..") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a local named pipe"));
+        }
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // As in `open`: a squatter's server could identify us, not act as us.
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+        let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        let mut h = INVALID_HANDLE_VALUE;
+        for _ in 0..50 {
+            // SAFETY: a valid NUL-terminated name; no security attributes.
+            h = unsafe { CreateFileW(wide.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, ptr::null(), OPEN_EXISTING, flags, 0) };
+            // SAFETY: reads this thread's last error.
+            if h != INVALID_HANDLE_VALUE || unsafe { GetLastError() } != ERROR_PIPE_BUSY {
+                break;
+            }
+            // SAFETY: as above.
+            unsafe { WaitNamedPipeW(wide.as_ptr(), 100) };
+        }
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let pipe = Pipe { h, server: false, aborted: AtomicBool::new(false) };
+        let mut pid = 0u32;
+        // SAFETY: our handle; the pid is written to a local.
+        if unsafe { GetNamedPipeServerProcessId(h, &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a query-only handle to that process, closed below.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process == 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe's server runs as another user"));
+        }
+        let theirs = process_user_sid(process);
+        // SAFETY: the handle opened above.
+        unsafe { CloseHandle(process) };
+        match (theirs, current_user_sid()) {
+            (Some(a), Some(b)) if a == b => Ok(pipe),
+            _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe's server runs as another user")),
+        }
     }
 
     /// Ends whatever read or write is waiting on this pipe, from any thread.
@@ -325,11 +392,17 @@ pub(crate) unsafe fn sid_to_string(sid: *mut std::ffi::c_void) -> Option<String>
 
 /// The current process user's SID as an S-1-… string.
 pub(crate) fn current_user_sid() -> Option<String> {
+    // SAFETY: the pseudo-handle of this process, never closed.
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+/// The SID of the user a process runs as, as an S-1-… string.
+fn process_user_sid(process: HANDLE) -> Option<String> {
     // SAFETY: a sequence of token calls, each checked; buffers sized from the
     // first (length-query) call.
     unsafe {
         let mut token: HANDLE = 0;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return None;
         }
         let mut len = 0u32;

@@ -1,0 +1,46 @@
+/* Group cold subsystems (containerd/CRI gRPC stack and Wasmtime/Cranelift)
+ * into a contiguous executable section separate from hot Docker daemon code,
+ * so Linux page-fault readahead does not pull unused cold code into VmRSS on
+ * Docker-only daemons. */
+SECTIONS {
+  .text.cold_subsystems : {
+    *(.text.*14kiri_api_proto*)
+    *(.text.*11tonic_prost*)
+    *(.text.*5tonic*)
+    *(.text.*12tokio_stream*)
+    *(.text.*10tokio_util*)
+    *(.text.*5tokio*)
+    *(.text.*11prost_types*)
+    *(.text.*5prost*)
+    *(.text.*10hyper_util*)
+    *(.text.*5hyper*)
+    *(.text.*9axum_core*)
+    *(.text.*4axum*)
+    *(.text.*5tower*)
+    *(.text.*14http_body_util*)
+    *(.text.*7matchit*)
+    *(.text.*2h25proto*)
+    *(.text.*2h25frame*)
+    *(.text.*2h25hpack*)
+    *(.text.*2h26server*)
+    *(.text.*2h26client*)
+    *(.text.*10containerd*)
+    *(.text.*6daemon3cri*)
+    *(.text.*6daemon3cni*)
+    *(.text.*6daemon7keepers*)
+    *(.text.*6daemon10keeperlink*)
+    *(.text.*6daemon7cgroups*)
+    *(.text.*6daemon4spec*)
+    *(.text.*6daemon6ingest*)
+    *(.text.*8wasmtime*)
+    *(.text.*17cranelift_codegen*)
+    *(.text.*18cranelift_frontend*)
+    *(.text.*17cranelift_bforest*)
+    *(.text.*16cranelift_entity*)
+    *(.text.*10wasmparser*)
+    *(.text.*12wasm_encoder*)
+    *(.text.*6pulley*)
+    *(.text.*9regalloc2*)
+  }
+}
+INSERT BEFORE .text;

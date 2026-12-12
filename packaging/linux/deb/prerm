@@ -14,6 +14,11 @@ stop_everything() {
 }
 case "$1" in
   remove|deconfigure)
+    # In node mode, stop pod keepers cleanly (releasing CNI leases via DEL)
+    # before stopping kiri.service and running pkill (which does not match kiri-init).
+    if [ -x /usr/bin/kiri ]; then
+      /usr/bin/kiri keeper stop >/dev/null 2>&1 || true
+    fi
     if [ -d /run/systemd/system ]; then
       systemctl disable --now kiri.service || true
     fi

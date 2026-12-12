@@ -12,10 +12,16 @@ mod firewall;
 mod fsview;
 mod hostopts;
 mod inroot;
+mod keeper;
 mod layers;
 mod localtime;
+mod logwriter;
 mod net;
 mod netlink;
+mod netns;
+mod outbox;
+mod peer;
+mod peerio;
 mod pid1;
 mod relay;
 mod rmtree;
@@ -55,7 +61,7 @@ pub fn main() {
         // Nothing above us can handle this; say why on the console and stop.
         eprintln!("kiri-init: {e}");
     }
-    if transport::is_host_process() {
+    if transport::is_host_process() || std::process::id() != 1 {
         std::process::exit(i32::from(result.is_err()));
     }
     power_off();
@@ -129,9 +135,46 @@ fn write_stderr_all(mut bytes: &[u8]) {
 fn run(init_start_ns: u64) -> io::Result<()> {
     // Before anything starts: every container and step inherits them.
     engine_rlimits();
-    let paths = if transport::is_host_process() {
-        // On a Linux host: the host's kernel filesystems, network and clock.
-        host_dirs()?
+    let mut node_daemon = None;
+    let paths = if transport::is_host_process() || std::process::id() != 1 {
+        match parse_args(std::env::args_os().skip(1))? {
+            InitMode::ScopeHelper => {
+                // Minimal helper process placed inside a newly created systemd
+                // transient scope (`PIDs=[helper_pid]`) until the container/holder
+                // clones into it via CLONE_INTO_CGROUP, then exits on stdin EOF
+                // (Pieces 3g-2 & 3g-3).
+                let mut b = [0u8; 1];
+                loop {
+                    // SAFETY: reading 1 byte from STDIN_FILENO until EOF/error.
+                    let n = unsafe { libc::read(libc::STDIN_FILENO, b.as_mut_ptr().cast(), 1) };
+                    if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Ok(());
+                }
+            }
+            InitMode::Keeper { pod_id } => {
+                transport::mark_host_process();
+                return keeper::run_keeper(&pod_id);
+            }
+            InitMode::Node => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "KIRI_AGENT_DIR must be set for host agent"));
+                }
+                sys::set_proc_name(c"kiri-agent");
+                node_daemon = Some(keeper::capture_parent_daemon_exe());
+                host_dirs(true)?
+            }
+            InitMode::Default => {
+                if !transport::is_host_process() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "kiri-init must run as PID 1, with KIRI_AGENT_DIR, or with --keeper <pod-id>",
+                    ));
+                }
+                host_dirs(false)?
+            }
+        }
     } else {
         leave_initramfs()?;
         mount_kernel_filesystems()?;
@@ -142,14 +185,73 @@ fn run(init_start_ns: u64) -> io::Result<()> {
         data_dirs()?
     };
 
-    let served = serve(&paths, init_start_ns);
+    // Only processes under this exact cgroup are taken as Kiri's containers.
+    peerio::set_containers_cgroup(&paths.cgroup);
+    let served = serve(&paths, init_start_ns, node_daemon);
     if transport::is_host_process() {
         // However the agent stops (Shutdown, its daemon gone, SIGTERM, an
         // error), nothing of the engine stays behind on a Linux host.
+        // In node mode (Piece 3f-2, p9), preserve IPv6 forwarding because
+        // CNI plugins and running pods rely on it across agent restarts.
         container::sweep(&paths, &paths.cgroup);
-        net::remove_host_network();
+        net::remove_host_network(node_daemon.is_some());
     }
     served
+}
+
+/// Operating mode parsed from host-side arguments.
+#[derive(Debug, PartialEq, Eq)]
+enum InitMode {
+    Default,
+    Node,
+    Keeper { pod_id: String },
+    ScopeHelper,
+}
+
+/// A host agent's or keeper's arguments:
+/// - none -> default host agent
+/// - `--node` -> Kubernetes node agent (the only way kiri-init learns node
+///   mode; it never reads `cri.toml`)
+/// - `--keeper <64-hex pod-id>` -> per-pod keeper process
+/// - `--scope-helper` -> short-lived systemd scope bootstrap helper (exits on stdin EOF)
+///
+/// Anything else is refused rather than ignored. In the VM (PID 1), the kernel
+/// passes init what it does not know of its command line; none is read.
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<InitMode> {
+    let mut iter = args;
+    let Some(first) = iter.next() else {
+        return Ok(InitMode::Default);
+    };
+    match first.to_str() {
+        Some("--node") => {
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            Ok(InitMode::Node)
+        }
+        Some("--scope-helper") => {
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            Ok(InitMode::ScopeHelper)
+        }
+        Some("--keeper") => {
+            let Some(id_os) = iter.next() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "--keeper requires a 64-hex pod id"));
+            };
+            if let Some(extra) = iter.next() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {extra:?}")));
+            }
+            let Some(id) = id_os.to_str() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid non-utf8 pod id"));
+            };
+            if !kiri_proto::is_valid_pod_id(id) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pod id {id:?}")));
+            }
+            Ok(InitMode::Keeper { pod_id: id.to_owned() })
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument {first:?}"))),
+    }
 }
 
 /// Sets the limits containers and build steps inherit (hostopts::agent_rlimits),
@@ -217,7 +319,7 @@ pub(crate) fn ensure_store_id(data_dir: &std::path::Path) -> io::Result<String> 
     Ok(id)
 }
 
-fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
+fn serve(paths: &container::Paths, init_start_ns: u64, node_daemon: Option<keeper::DaemonExe>) -> io::Result<()> {
     let data_root = paths.layers.parent().unwrap_or_else(|| std::path::Path::new(DATA));
     let store_id = ensure_store_id(data_root)?;
     let mut conn = dial_host()?;
@@ -226,7 +328,7 @@ fn serve(paths: &container::Paths, init_start_ns: u64) -> io::Result<()> {
     Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns, ready_ns: boottime_ns(), mem_total_kib, mem_available_kib, store_id: &store_id })
         .encode(&mut out);
     conn.write_all(&out)?;
-    agent::serve(conn, paths)
+    agent::serve(conn, paths, node_daemon)
 }
 
 /// Temporary ext4 repair and offline resize tools unpacked from `initramfs.cpio`
@@ -334,7 +436,7 @@ fn mount_kernel_filesystems() -> io::Result<()> {
 /// umask the containers' own processes start with must stay conventional
 /// (022), or nothing running as a non-root user in a container could read
 /// its own resolv.conf.
-fn host_dirs() -> io::Result<container::Paths> {
+fn host_dirs(node: bool) -> io::Result<container::Paths> {
     // SAFETY: umask only changes this process's file-creation mask.
     unsafe { libc::umask(0o022) };
     let root = PathBuf::from(DATA);
@@ -355,7 +457,7 @@ fn host_dirs() -> io::Result<container::Paths> {
         }
     }
     if let Some(data) = &data {
-        mount_agent_data(data, &root)?;
+        mount_agent_data_checked(data, &root, node, &keeper::keeper_root_path())?;
     } else {
         detach_deleted_bind_mount(&root);
     }
@@ -373,12 +475,14 @@ fn host_dirs() -> io::Result<container::Paths> {
     if AGENT_LOCK.get().is_none() {
         take_over(&root, || sweep_recorded_cgroup(&root))?;
     }
-    let (cgroup_root, cgroup) = host_cgroup()?;
+    let (cgroup_root, cgroup) = host_cgroup(node)?;
     let paths = container::Paths {
         layers: root.join("layers"),
         containers: root.join("containers"),
         cgroup,
         cgroup_root,
+        run_dir: PathBuf::from("/run/kiri"),
+        record_extra_cgroups: true,
     };
     mkdir(&paths.layers, 0o700)?;
     mkdir(&paths.containers, 0o700)?;
@@ -392,16 +496,26 @@ fn host_dirs() -> io::Result<container::Paths> {
         }
     }
     container::sweep(&paths, &paths.cgroup);
+    sweep_extra_cgroups(&root, &paths.cgroup_root);
     std::fs::write(&record, paths.cgroup.as_os_str().as_encoded_bytes())?;
     std::env::set_current_dir(&paths.layers)?;
     Ok(paths)
 }
 
 /// Bind-mounts `src` (the chosen folder's `agent` directory, from
-/// `KIRI_AGENT_DATA`) onto `/var/lib/kiri` so every agent path stays under
-/// `/var/lib/kiri` while living on the chosen disk. No-op when `src` is
+/// `KIRI_AGENT_DATA`) onto `target` (`/var/lib/kiri`) so every agent path stays
+/// under `/var/lib/kiri` while living on the chosen disk. No-op when `src` is
 /// already mounted there; detaches any other mount on `target` first.
-fn mount_agent_data(src: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+///
+/// In node mode (`node == true`), refuses to change the bind mount while any
+/// pod keeper under `keeper_root` is live (design.md K13, Piece 3o-2), leaving
+/// the existing mount and every keeper's roots untouched.
+pub fn mount_agent_data_checked(
+    src: &std::path::Path,
+    target: &std::path::Path,
+    node: bool,
+    keeper_root: &std::path::Path,
+) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -410,6 +524,16 @@ fn mount_agent_data(src: &std::path::Path, target: &std::path::Path) -> io::Resu
     let (sm, tm) = (std::fs::metadata(src)?, std::fs::metadata(target)?);
     if (sm.dev(), sm.ino()) == (tm.dev(), tm.ino()) {
         return Ok(());
+    }
+    if node && keeper::any_live_keeper(keeper_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "refusing to change KIRI_AGENT_DATA bind on {} to {} while pod keepers are live; run `kiri keeper restart` after draining",
+                target.display(),
+                src.display()
+            ),
+        ));
     }
     let c_target = CString::new(target.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     if std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|m| is_mounted_at(&m, target)) {
@@ -486,9 +610,110 @@ fn sweep_recorded_cgroup(root: &std::path::Path) {
             containers: root.join("containers"),
             cgroup: old.clone(),
             cgroup_root: old.clone(),
+            run_dir: PathBuf::from("/run/kiri"),
+            record_extra_cgroups: true,
         };
         container::sweep(&paths, &old);
     }
+    if let Ok(cg_root) = cgroup2_root() {
+        sweep_extra_cgroups(root, &cg_root);
+    }
+}
+
+/// Ensures `cgroup_root/<parent>` exists strictly under `cgroup_root` without
+/// traversing symlinks, and enables available cgroup v2 controllers along the
+/// chain (Piece 3f-1b).
+pub fn ensure_cgroup_parent(cgroup_root: &std::path::Path, parent: &str) -> io::Result<PathBuf> {
+    let norm = hostopts::validate_cgroup_parent(parent)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup_parent {parent:?}")))?;
+    let mut cur = cgroup_root.to_path_buf();
+    for seg in norm.trim_start_matches('/').split('/') {
+        let next = cur.join(seg);
+        match std::fs::symlink_metadata(&next) {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cgroup parent {} is not a real directory", next.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir(&next)?;
+            }
+            Err(e) => return Err(e),
+        }
+        for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
+            let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+        }
+        cur = next;
+    }
+    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
+        let _ = std::fs::write(cur.join("cgroup.subtree_control"), c);
+    }
+    Ok(cur)
+}
+
+/// Verifies that an existing systemd scope cgroup directory `cgroup_root/<scope>`
+/// exists strictly under `cgroup_root` with no symlinks along any path segment
+/// (Pieces 3g-2 & 3g-3). Never creates or modifies directories.
+pub fn verify_existing_cgroup(cgroup_root: &std::path::Path, path: &str) -> io::Result<PathBuf> {
+    let norm = hostopts::validate_cgroup_parent(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid cgroup scope path {path:?}")))?;
+    let mut cur = cgroup_root.to_path_buf();
+    for seg in norm.trim_start_matches('/').split('/') {
+        let next = cur.join(seg);
+        let md = std::fs::symlink_metadata(&next)?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cgroup scope {} is not a real directory", next.display()),
+            ));
+        }
+        cur = next;
+    }
+    Ok(cur)
+}
+
+/// Appends a custom container cgroup path to `<data_root>/agent.cgroups` so
+/// the next agent's startup sweep kills and removes it if this agent crashes.
+pub fn record_extra_cgroup(data_root: &std::path::Path, cgroup: &std::path::Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(text) = cgroup.to_str() else { return };
+    if text.contains('\n') {
+        return;
+    }
+    let path = data_root.join("agent.cgroups");
+    if let Ok(existing) = std::fs::read_to_string(&path)
+        && existing.lines().any(|l| l == text)
+    {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path) {
+        let _ = writeln!(f, "{text}");
+    }
+}
+
+/// Sweeps any container cgroups recorded in `<data_root>/agent.cgroups` that
+/// lie strictly beneath `cgroup_root`.
+fn sweep_extra_cgroups(data_root: &std::path::Path, cgroup_root: &std::path::Path) {
+    let path = data_root.join("agent.cgroups");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cg = PathBuf::from(line);
+        let safe = cg != cgroup_root
+            && cg.starts_with(cgroup_root)
+            && cg.components().all(|c| !matches!(c, std::path::Component::ParentDir))
+            && std::fs::symlink_metadata(&cg).is_ok_and(|m| !m.file_type().is_symlink());
+        if safe && is_cgroup2_dir(&cg) {
+            container::sweep_single_cgroup(&cg);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// One agent per data directory on a Linux host: takes `agent.lock` (an
@@ -680,16 +905,30 @@ fn cgroup2_root() -> io::Result<PathBuf> {
 /// Started again from inside a `kiri-host` leaf (the daemon stays there
 /// when its agent restarts), it is not nested again.
 ///
+/// On a Kubernetes node (`node`), nothing moves and no controller is
+/// enabled in the agent's own cgroup, the unit's: with `KillMode=process`
+/// (node.conf), systemd could not start the next daemon in a cgroup that
+/// hands down controllers (cgroup v2's no-internal-process rule,
+/// 219/CGROUP), and `DelegateSubgroup=`, which would avoid it, needs
+/// systemd 254. Containers go in `kiri` at the top, containerd's cgroupfs
+/// layout, with controllers enabled from the root down as the kubelet's
+/// cgroupfs driver does for `kubepods`.
+///
 /// Returns `(cgroup_root, containers_cgroup)`. On a hybrid cgroup tree
 /// (stock WSL 2, where `/sys/fs/cgroup` is a tmpfs holding v1 mounts and
 /// `cgroup2` is at `/sys/fs/cgroup/unified`), `cgroup_root` is that
 /// `cgroup2` mountpoint rather than `/sys/fs/cgroup`.
-fn host_cgroup() -> io::Result<(PathBuf, PathBuf)> {
+fn host_cgroup(node: bool) -> io::Result<(PathBuf, PathBuf)> {
     let own = std::fs::read_to_string("/proc/self/cgroup")?;
     let rel = cgroup2_rel(&own);
     let root = cgroup2_root()?;
     if root != std::path::Path::new("/sys/fs/cgroup") {
         eprintln!("kiri-init: using cgroup v2 at {}", root.display());
+    }
+    if node {
+        let kiri = root.join("kiri");
+        containers_cgroup(&kiri);
+        return Ok((root, kiri));
     }
     let own = root.join(&rel);
     let mut base = own.clone();
@@ -736,7 +975,7 @@ fn host_cgroup() -> io::Result<(PathBuf, PathBuf)> {
 pub fn containers_cgroup(kiri: &std::path::Path) {
     let _ = std::fs::create_dir(kiri);
     let Some(base) = kiri.parent() else { return };
-    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io"] {
+    for c in ["+cpu", "+memory", "+pids", "+cpuset", "+io", "+hugetlb"] {
         let _ = std::fs::write(base.join("cgroup.subtree_control"), c);
         let _ = std::fs::write(kiri.join("cgroup.subtree_control"), c);
     }
@@ -852,6 +1091,8 @@ fn data_dirs() -> io::Result<container::Paths> {
         containers: root.join("containers"),
         cgroup: PathBuf::from("/sys/fs/cgroup/kiri"),
         cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+        run_dir: PathBuf::from("/run/kiri"),
+        record_extra_cgroups: false,
     };
     std::fs::create_dir_all(&paths.layers)?;
     std::fs::create_dir_all(&paths.containers)?;
@@ -862,7 +1103,7 @@ fn data_dirs() -> io::Result<container::Paths> {
     // run their own containers (Kubernetes, Docker in Docker) find them.
     sys::write_file("/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids")?;
     sys::write_file("/sys/fs/cgroup/kiri/cgroup.subtree_control", "+cpu +memory +pids")?;
-    for c in ["+cpuset", "+io"] {
+    for c in ["+cpuset", "+io", "+hugetlb"] {
         let _ = sys::write_file("/sys/fs/cgroup/cgroup.subtree_control", c);
         let _ = sys::write_file("/sys/fs/cgroup/kiri/cgroup.subtree_control", c);
     }
@@ -1291,5 +1532,82 @@ mod store_id_tests {
 
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod node_arg_tests {
+    use std::ffi::OsString;
+
+    fn args(a: &[&str]) -> impl Iterator<Item = OsString> {
+        a.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn only_node_or_keeper_is_taken_and_anything_else_is_refused() {
+        assert_eq!(super::parse_args(args(&[])).unwrap(), super::InitMode::Default);
+        assert_eq!(super::parse_args(args(&["--node"])).unwrap(), super::InitMode::Node);
+        let valid_pod = "a".repeat(64);
+        assert_eq!(
+            super::parse_args(args(&["--keeper", &valid_pod])).unwrap(),
+            super::InitMode::Keeper { pod_id: valid_pod.clone() }
+        );
+        for bad in [
+            &["--nodes"][..],
+            &["node"],
+            &["--node", "--debug"],
+            &["--node", "--keeper", &valid_pod],
+            &["--keeper"],
+            &["--keeper", "not-64-hex"],
+            &["--keeper", &valid_pod, "extra"],
+            &[""],
+        ] {
+            assert!(super::parse_args(args(bad)).is_err(), "{bad:?} taken");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cgroup_parent_tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn ensure_cgroup_parent_creates_chain_and_rejects_symlinks_or_bad_paths() {
+        let root = std::env::temp_dir().join(format!("kiri-cg-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let created = super::ensure_cgroup_parent(&root, "/kubepods/burstable/pod-1").unwrap();
+        assert_eq!(created, root.join("kubepods/burstable/pod-1"));
+        assert!(created.is_dir());
+
+        // Idempotent when called a second time.
+        let again = super::ensure_cgroup_parent(&root, "/kubepods//burstable/pod-1/").unwrap();
+        assert_eq!(again, created);
+
+        // Rejects invalid paths.
+        for bad in ["", "/", "relative", "/kubepods/../etc", "/kubepods/./p"] {
+            assert!(super::ensure_cgroup_parent(&root, bad).is_err(), "{bad:?}");
+        }
+
+        // Rejects symlinks anywhere along the parent chain.
+        let outside = std::env::temp_dir().join(format!("kiri-cg-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sneaky")).unwrap();
+        assert!(super::ensure_cgroup_parent(&root, "/sneaky/pod").is_err());
+
+        // Records unique extra cgroups in agent.cgroups (mode 0600).
+        let cg1 = PathBuf::from("/sys/fs/cgroup/kubepods/pod-1/c1");
+        let cg2 = PathBuf::from("/sys/fs/cgroup/kiri-pods/p2");
+        super::record_extra_cgroup(&root, &cg1);
+        super::record_extra_cgroup(&root, &cg1);
+        super::record_extra_cgroup(&root, &cg2);
+        let text = std::fs::read_to_string(root.join("agent.cgroups")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["/sys/fs/cgroup/kubepods/pod-1/c1", "/sys/fs/cgroup/kiri-pods/p2"]);
+
+        let _ = std::fs::remove_dir_all(&outside);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

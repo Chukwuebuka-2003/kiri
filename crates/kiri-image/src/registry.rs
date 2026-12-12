@@ -1244,12 +1244,30 @@ impl Client {
         tee: Option<&dyn LayerTee>,
     ) -> Result<Image, Error> {
         let targets = self.targets(reference);
-        self.pull_from_tee(store, reference, &targets, platform, progress, cancel, tee)
+        self.pull_from_tee(store, reference, &targets, platform, progress, cancel, tee, true)
+    }
+
+    /// Everything [`Client::pull_with`] does but record the image: the
+    /// index (if the registry served one), the platform's manifest, its
+    /// config and its layers end up in the store, each verified against its
+    /// digest, and the image record is returned for the caller to keep
+    /// where it wants (Docker's index, a containerd namespace).
+    pub fn fetch_with(
+        &self,
+        store: &Store,
+        reference: &Reference,
+        platform: &Platform,
+        progress: &(dyn Fn(Progress) + Sync),
+        cancel: &Cancel,
+    ) -> Result<Image, Error> {
+        let targets = self.targets(reference);
+        self.pull_from_tee(store, reference, &targets, platform, progress, cancel, None, false)
     }
 
     /// [`Client::pull_with`] over an explicit list of references: the first
     /// that resolves the image is where its layers come from. `name` is the
-    /// reference the image is recorded as.
+    /// reference the image is recorded as (in Docker's index only with
+    /// `record`; otherwise the caller keeps it).
     #[cfg(test)]
     fn pull_from(
         &self,
@@ -1260,7 +1278,7 @@ impl Client {
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &Cancel,
     ) -> Result<Image, Error> {
-        self.pull_from_tee(store, name, targets, platform, progress, cancel, None)
+        self.pull_from_tee(store, name, targets, platform, progress, cancel, None, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1273,6 +1291,7 @@ impl Client {
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &Cancel,
         tee: Option<&dyn LayerTee>,
+        record: bool,
     ) -> Result<Image, Error> {
         let _on = cancel.enter();
         let mut last: Option<Error> = None;
@@ -1289,7 +1308,7 @@ impl Client {
             // A mirror that fails anywhere in the pull (no manifest, a layer
             // missing or wrong, an image for another platform) hands it to
             // the next, and Docker Hub last.
-            let pulled = client.resolve(target, platform, cancel).and_then(|r| client.download_layers(store, name, &r, platform, progress, cancel, tee));
+            let pulled = client.resolve(target, platform, cancel).and_then(|r| client.download_layers(store, name, &r, platform, progress, cancel, tee, record));
             match pulled {
                 Ok(image) => {
                     if mirror {
@@ -1325,6 +1344,9 @@ impl Client {
             return Err(Error::Manifest("manifest failed digest check".into()));
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+        // Kept as served (with the image, below), so containerd clients read
+        // the same bytes and digest: it must be one they can read.
+        crate::oci::Manifest::parse(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
 
         // An index lists one manifest per platform; pick ours and fetch it.
         let index_digest = manifest.manifests.is_some().then(|| sha256_digest(&bytes));
@@ -1348,6 +1370,7 @@ impl Client {
                 return Err(Error::Manifest(format!("manifest {} failed digest check", entry.digest)));
             }
             let m: Manifest = serde_json::from_slice(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+            crate::oci::Manifest::parse(&entry_bytes).map_err(|e| Error::Manifest(e.to_string()))?;
             (Some(bytes), m, entry_bytes, entry.digest.clone())
         } else {
             if r.is_digest() && sha256_digest(&bytes) != r.reference {
@@ -1360,8 +1383,9 @@ impl Client {
     }
 
     /// The second half of a pull: the config and layers of `resolved`,
-    /// downloaded from the registry that resolved it, and recorded under
-    /// `name`, the reference the user asked for.
+    /// downloaded from the registry that resolved it, and named `name`, the
+    /// reference the user asked for; recorded in Docker's index with
+    /// `record`.
     #[allow(clippy::too_many_arguments)]
     fn download_layers(
         &self,
@@ -1372,11 +1396,23 @@ impl Client {
         progress: &(dyn Fn(Progress) + Sync),
         cancel: &Cancel,
         tee: Option<&dyn LayerTee>,
+        record: bool,
     ) -> Result<Image, Error> {
         let Resolved { target, index_digest, index_bytes, digest, manifest, manifest_bytes, media_type } = resolved;
         let (Some(config), Some(layers)) = (manifest.config.as_ref(), manifest.layers.as_ref()) else {
             return Err(Error::Manifest(format!("{media_type} has no config or layers")));
         };
+        // Sizes come from the registry: one too big to be real is refused
+        // before anything is fetched, and each blob is cut off at its size.
+        if config.size > crate::store::MAX_CONFIG {
+            return Err(Error::Manifest(format!("config {} declares {} bytes; the limit is {}", config.digest, config.size, crate::store::MAX_CONFIG)));
+        }
+        if let Some(l) = layers.iter().find(|l| l.size > crate::oci::MAX_BLOB) {
+            return Err(Error::Manifest(format!("layer {} declares {} bytes", l.digest, l.size)));
+        }
+        if layers.len() > crate::oci::MAX_CHILDREN {
+            return Err(Error::Manifest(format!("{} layers: the limit is {}", layers.len(), crate::oci::MAX_CHILDREN)));
+        }
 
         let mut layers: Vec<Layer> = layers
             .iter()
@@ -1417,6 +1453,7 @@ impl Client {
         let fetch_config = || -> Result<(), Error> {
             let _on = cancel.enter();
             if let Some(pin) = store.pin_existing(&config.digest, config.size) {
+                store.touch(&config.digest);
                 pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
                 return Ok(());
             }
@@ -1446,6 +1483,7 @@ impl Client {
         let mut reused_unpacked: HashMap<String, (String, u64)> = HashMap::new();
         for l in &layers {
             if let Some(pin) = store.pin_existing(&l.digest, l.size) {
+                store.touch(&l.digest);
                 initial_cached.push(true);
                 pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
             } else if let Some(u) = tee.and_then(|t| t.has_unpacked(l)) {
@@ -1482,6 +1520,7 @@ impl Client {
                             return;
                         }
                         let (cached, result) = if let Some(pin) = store.pin_existing(&layer.digest, layer.size) {
+                            store.touch(&layer.digest);
                             pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
                             (true, Ok(layer.size))
                         } else if reused_unpacked.contains_key(&layer.digest) {
@@ -1597,7 +1636,9 @@ impl Client {
                 return Err(Error::Cancelled);
             }
             store.sync_blobs()?;
-            store.put_image(image.clone())?;
+            if record {
+                store.put_image(image.clone())?;
+            }
             Ok(())
         })();
         if let Err(e) = save_result {
@@ -1609,6 +1650,20 @@ impl Client {
             t.finish_pull(&mut image);
         }
         Ok(image)
+    }
+
+    /// Fetches the manifest (or index) `digest` of `reference`'s repository
+    /// into the store, verified. For images pulled before manifests were
+    /// kept: their record names the digest, the bytes were never stored.
+    pub fn fetch_manifest(&self, store: &Store, reference: &Reference, digest: &str) -> Result<(), Error> {
+        self.warm_up(reference, "pull")?;
+        let (bytes, _) = self.manifest(reference, digest)?;
+        if sha256_digest(&bytes) != digest {
+            return Err(Error::Manifest(format!("manifest {digest} failed digest check")));
+        }
+        crate::oci::Manifest::parse(&bytes).map_err(|e| Error::Manifest(e.to_string()))?;
+        store.put_blob(&bytes)?;
+        Ok(())
     }
 
     fn manifest(&self, r: &Reference, reference: &str) -> Result<(Vec<u8>, String), Error> {
@@ -1958,7 +2013,7 @@ impl Client {
         if status != 200 {
             return Err(Error::Status { url: realm.clone(), status, body: String::new() });
         }
-        let t: Token = serde_json::from_slice(&resp.body_mut().read_to_vec()?).map_err(|e| Error::Http(e.to_string()))?;
+        let t: Token = serde_json::from_slice(&resp.body_mut().with_config().limit(4 << 20).read_to_vec()?).map_err(|e| Error::Http(e.to_string()))?;
         // The distribution spec: 60 seconds when the server does not say.
         let ttl = Duration::from_secs(t.expires_in.filter(|&s| s > 0).unwrap_or(60));
         Ok((t.token.or(t.access_token).ok_or_else(|| Error::Http("token response had no token".into()))?, ttl))
@@ -2275,16 +2330,30 @@ impl Client {
             }
             (image.config_digest.clone(), config_size)
         };
-        let manifest = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": OCI_MANIFEST,
-            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_size},
-            "layers": pushed_layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
+        // The manifest the image was pulled with, when it is stored and still
+        // names exactly the blobs pushed: the pushed image keeps its digest.
+        let stored = store.read_manifest(&image.digest).ok().and_then(|b| {
+            let m = crate::oci::Manifest::parse(&b).ok()?;
+            let same = m.config.as_ref().is_some_and(|c| c.digest == cfg_digest)
+                && m.layers.len() == pushed_layers.len()
+                && m.layers.iter().zip(&pushed_layers).all(|(a, b)| a.digest == b.digest);
+            same.then(|| (m.kind().to_owned(), b))
         });
-        let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?;
+        let (media_type, bytes) = match stored {
+            Some(s) => s,
+            None => {
+                let manifest = serde_json::json!({
+                    "schemaVersion": 2,
+                    "mediaType": OCI_MANIFEST,
+                    "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg_digest, "size": cfg_size},
+                    "layers": pushed_layers.iter().map(|l| serde_json::json!({"mediaType": oci_layer_type(&l.media_type), "digest": l.digest, "size": l.size})).collect::<Vec<_>>(),
+                });
+                (OCI_MANIFEST.to_owned(), serde_json::to_vec(&manifest).map_err(|e| Error::Manifest(e.to_string()))?)
+            }
+        };
         let url = format!("{base}/v2/{repo}/manifests/{}", target.reference);
         let put = self.authed(target, "pull,push", |auth| {
-            let mut req = self.agent_for(&url).put(&url).header("Content-Type", OCI_MANIFEST);
+            let mut req = self.agent_for(&url).put(&url).header("Content-Type", &media_type);
             if let Some(a) = auth {
                 req = req.header("Authorization", a);
             }
@@ -5903,7 +5972,7 @@ mod tests {
         let tee = DedupTee(&store, AtomicBool::new(false));
         let r = Reference::parse(&format!("{host}/app:b")).unwrap();
         let pulled = test_client()
-            .pull_from_tee(&store, &r, &[(r.clone(), None)], &Platform { os: "linux".into(), architecture: "amd64".into() }, &|_| {}, &Cancel::new(), Some(&tee))
+            .pull_from_tee(&store, &r, &[(r.clone(), None)], &Platform { os: "linux".into(), architecture: "amd64".into() }, &|_| {}, &Cancel::new(), Some(&tee), true)
             .unwrap();
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(&host);

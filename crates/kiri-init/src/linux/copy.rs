@@ -191,6 +191,8 @@ fn job(sock: OwnedFd, chan: OwnedFd, running: &[(&str, libc::pid_t)], paths: &Pa
         Err(e) => return reply_error(&mut conn, &format!("bad frame: {e:?}")),
     };
     let result = match spec.op {
+        // Task IO for a containerd client in a container.
+        copy_op::PEER_OPEN => super::peerio::serve(&mut conn, &spec, running),
         // These read the writable layer itself, next to the image's layers.
         copy_op::DIFF | copy_op::COMMIT => layer_job(&mut conn, &spec, paths),
         // And this one writes it, before the container ever runs.
@@ -2493,6 +2495,8 @@ mod tests {
             containers: base.join("containers"),
             cgroup: base.join("cgroup"),
             cgroup_root: base.clone(),
+            run_dir: base.join("run"),
+            record_extra_cgroups: false,
         };
 
         // Build rich input OCI layer tar using `kiri_proto::layertar`.
@@ -2754,6 +2758,8 @@ mod tests {
                 containers: paths.containers.clone(),
                 cgroup: paths.cgroup.clone(),
                 cgroup_root: paths.cgroup_root.clone(),
+                run_dir: paths.run_dir.clone(),
+                record_extra_cgroups: paths.record_extra_cgroups,
             };
             let handle = std::thread::spawn(move || {
                 // Isolate this thread's `/` and cwd so `chroot` in `pack_layer_job` does not affect the test process.

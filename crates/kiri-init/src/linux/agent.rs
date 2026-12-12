@@ -12,6 +12,7 @@ use kiri_proto::{Exited, MAX_OUTPUT_CHUNK, MemoryPressure, Msg, Stats, Stream};
 
 use super::container::{self, NetCtx, Paths, Process, Root};
 use super::net::{self, Bridges, Dhcp};
+use super::outbox::{CONTROLLER_BUDGET, OUTPUT_FRAME_OVERHEAD, Outbox};
 use super::{fsnotify, layers, meminfo_full, sys};
 
 /// Input held for a process that is not reading yet. The host sends at most
@@ -77,9 +78,9 @@ impl HostDns {
     }
 }
 
-pub fn serve(conn: File, paths: &Paths) -> io::Result<()> {
+pub fn serve(conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>) -> io::Result<()> {
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
-    let served = serve_loop(conn, paths, &mut procs);
+    let served = serve_loop(conn, paths, node_daemon, &mut procs);
     leave(&mut procs, super::transport::is_host_process());
     served
 }
@@ -101,7 +102,7 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
     super::rmtree::stop_trash_reaper();
 }
 
-fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
+fn serve_loop(mut conn: File, paths: &Paths, node_daemon: Option<super::keeper::DaemonExe>, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
@@ -165,6 +166,12 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     } else {
         super::relay::listen_engine().inspect_err(|e| eprintln!("kiri-init: no engine socket for containers: {e}")).ok()
     };
+    // containerd's API for containers that mount its socket (VM only).
+    let containerd_api = if host_process {
+        None
+    } else {
+        super::relay::listen_unix(super::peerio::CONTAINERD_SOCK).inspect_err(|e| eprintln!("kiri-init: no containerd socket for containers: {e}")).ok()
+    };
     let copies = super::copy::listen()?;
     // USB passthrough (VM only: on a Linux host containers see the host's devices).
     let usb = if host_process { None } else { super::usb::listen().inspect_err(|e| eprintln!("kiri-init: no USB passthrough: {e}")).ok() };
@@ -182,6 +189,8 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     let mut frame = Vec::with_capacity(4096);
     let mut out = Vec::with_capacity(4096);
+    let mut outbox = Outbox::new(CONTROLLER_BUDGET);
+    let conn_fd = conn.as_raw_fd();
     let mut chunk = vec![0u8; MAX_OUTPUT_CHUNK];
     let mut fs_buf = Vec::new();
     let mut fs_events = fsnotify::Pending::default();
@@ -195,7 +204,11 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         settle_roots(procs, &mut dns, &mut failed_starts);
         reconcile_devsync(&mut devsync, procs);
         fds.clear();
-        fds.push(libc::pollfd { fd: conn.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+        let mut conn_events = libc::POLLIN;
+        if !outbox.is_empty() {
+            conn_events |= libc::POLLOUT;
+        }
+        fds.push(libc::pollfd { fd: conn_fd, events: conn_events, revents: 0 });
         fds.push(libc::pollfd { fd: sigfd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         // Always present (fd -1 is ignored by poll), so process fds start at 3.
         fds.push(libc::pollfd { fd: dhcp.as_ref().map_or(-1, Dhcp::fd), events: libc::POLLIN, revents: 0 });
@@ -204,6 +217,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
         fds.push(libc::pollfd { fd: framed.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: ssh_agent.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: engine_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        fds.push(libc::pollfd { fd: containerd_api.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: copies.as_raw_fd(), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: usb.as_ref().map_or(-1, |l| l.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.push(libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -230,7 +244,8 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             }
             // Before its root is in place a child writes nothing there but
             // the reason it failed, which the agent keeps for `AwaitStart`.
-            if p.run.entered() {
+            // When the outbox is full, pause output reads so the budget holds.
+            if p.run.entered() && outbox.can_queue_output(OUTPUT_FRAME_OVERHEAD + p.run.id.len()) {
                 for fd in [&p.run.stdout, &p.run.stderr].into_iter().flatten() {
                     fds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
                 }
@@ -265,6 +280,10 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 continue;
             }
             return Err(e);
+        }
+
+        if fds[0].revents & libc::POLLOUT != 0 {
+            outbox.flush(conn_fd)?;
         }
 
         if let Some(d) = dhcp.as_mut() {
@@ -315,7 +334,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     measuring = None;
                     out.clear();
                     kiri_proto::encode_usage(&mut out, &lines);
-                    conn.write_all(&out)?;
+                    outbox.send_urgent(conn_fd, &out)?;
                 }
                 continue;
             }
@@ -339,7 +358,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     let (mem_stall, _) = super::cgroup::memory_trouble();
                     out.clear();
                     Msg::MemoryPressure(MemoryPressure { mem_available_kib, mem_stall }).encode(&mut out);
-                    conn.write_all(&out)?;
+                    let _ = outbox.send_output(conn_fd, &out)?;
                 }
                 continue;
             }
@@ -372,6 +391,12 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 }
                 continue;
             }
+            if let Some(l) = containerd_api.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
+                while let Some(r) = super::peerio::accept(l) {
+                    relays.push(r);
+                }
+                continue;
+            }
             if let Some(l) = engine_api.as_ref().filter(|l| l.as_raw_fd() == pfd.fd) {
                 while let Some(r) = super::relay::accept_engine(l) {
                     relays.push(r);
@@ -395,20 +420,26 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             }
             // Only process stdin is polled for writing beyond this point.
             if pfd.events & libc::POLLOUT != 0 {
-                flush_input(procs, pfd.fd, &mut conn, &mut out)?;
+                flush_input(procs, pfd.fd, &mut outbox, conn_fd, &mut out)?;
                 continue;
             }
             let Some((pid, stream)) = owner(procs, pfd.fd) else { continue };
             let p = procs.get_mut(&pid).expect("owner found it");
+            let overhead = OUTPUT_FRAME_OVERHEAD + p.run.id.len();
+            let room = outbox.output_room(overhead);
+            if room == 0 {
+                continue;
+            }
             let slot = if stream == Stream::Stdout { &mut p.run.stdout } else { &mut p.run.stderr };
             let fd = slot.as_ref().expect("polled fd is open").as_raw_fd();
             // SAFETY: reading into a buffer we own from a descriptor we own.
-            let got = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let got = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len().min(room)) };
             if got > 0 {
                 p.tty_hup = None;
                 out.clear();
                 Msg::Output { id: &p.run.id, stream, data: &chunk[..got as usize] }.encode(&mut out);
-                conn.write_all(&out)?;
+                let queued = outbox.send_output(conn_fd, &out)?;
+                debug_assert!(queued, "read length was capped to outbox output_room");
             } else if got < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EIO) {
                 // Output fds are read before `sigfd`: reap first so an exited
                 // child closes at once instead of waiting `TTY_HUP_WAIT`. Only
@@ -464,10 +495,10 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
             .collect();
         for pid in done {
             let p = procs.remove(&pid).expect("listed above");
-            finish(&mut conn, &mut dns, procs, p, true)?;
+            finish(&mut outbox, conn_fd, &mut dns, procs, p, true)?;
         }
 
-        if fds[0].revents != 0 {
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             if !read_frame(&mut conn, &mut frame)? {
                 // The host went away: on a Linux host, the daemon died. Its
                 // containers do not outlive it (there is no live restore).
@@ -547,9 +578,16 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     // Only its network namespace is joined, which exists from
                     // clone: a container still filling a volume will do.
                     let join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::NETNS).next().and_then(|t| netns_pid(procs, t));
-                    // A PID or IPC namespace exists from clone too.
+                    // A PID, IPC or UTS namespace exists from clone too. A CRI
+                    // pod's containers join its holder's (`ipcns`, `utsns`).
                     let pid_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::PIDNS).next().and_then(|t| live_pid(procs, t));
-                    let ipc_join_pid = spec.opts.iter().find_map(|l| l.strip_prefix("ipc\tcontainer\t")).and_then(|t| live_pid(procs, t));
+                    let ipc_join_pid = spec
+                        .opts
+                        .iter()
+                        .find_map(|l| l.strip_prefix("ipc\tcontainer\t"))
+                        .or_else(|| kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::IPCNS).next())
+                        .and_then(|t| live_pid(procs, t));
+                    let uts_join_pid = kiri_proto::net_opts::values(spec.net.opts, kiri_proto::net_opts::UTSNS).next().and_then(|t| live_pid(procs, t));
                     if host_process {
                         host_dns.get();
                     }
@@ -557,13 +595,21 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     container::spawn(
                     &spec,
                     paths,
-                    NetCtx { bridges: &mut bridges, dns: &mut dns, upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns.servers[..], |l| &l.dns), join_pid, pid_join_pid, ipc_join_pid },
+                    NetCtx {
+                        bridges: &mut bridges,
+                        dns: &mut dns,
+                        upstream_dns: dhcp.as_ref().and_then(|d| d.lease.as_ref()).map_or(&host_dns.servers[..], |l| &l.dns),
+                        join_pid,
+                        pid_join_pid,
+                        ipc_join_pid,
+                        uts_join_pid,
+                    },
                 )
                 } {
                     Ok(run) => {
                         let cloned_ns = sys::boottime_ns();
                         Msg::Started { id: &run.id, pid: run.pid as u32, starting: !run.entered() }.encode(&mut out);
-                        admit(&mut conn, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
+                        admit(&mut outbox, conn_fd, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
                         reconcile_devsync(&mut devsync, procs);
                     }
                     Err(e) => Msg::Error(&container::start_error(&format!("run {}", spec.id), &e)).encode(&mut out),
@@ -581,13 +627,18 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     // Its namespaces are entered through /proc/<pid>: only a
                     // container still running, never one exited under a freed pid.
                     // The container's own seccomp profile goes with it, if it has one.
-                    match running_pid(procs, spec.container_id).and_then(|pid| procs.get(&pid).map(|p| (pid, p.run.seccomp.clone()))) {
+                    match running_pid(procs, spec.container_id).and_then(|pid| {
+                        procs.get(&pid).map(|p| {
+                            let cg = p.run.cgroup().map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(spec.container_id));
+                            (pid, cg, p.run.seccomp.clone())
+                        })
+                    }) {
                         None => Msg::Error(&format!("container {} is not running", spec.container_id)).encode(&mut out),
-                        Some((pid, profile)) => match container::exec(&spec, pid, paths, &profile) {
+                        Some((pid, cg, profile)) => match container::exec(&spec, pid, paths, &cg, &profile) {
                             Ok(run) => {
                                 let cloned_ns = sys::boottime_ns();
                                 Msg::Started { id: &run.id, pid: run.pid as u32, starting: false }.encode(&mut out);
-                                admit(&mut conn, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
+                                admit(&mut outbox, conn_fd, &mut dns, procs, new_proc(run, received_ns, cloned_ns))?;
                             }
                             Err(e) => Msg::Error(&container::start_error(&format!("exec in {}", spec.container_id), &e)).encode(&mut out),
                         },
@@ -607,7 +658,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         }
                     }
                     if let Some(fd) = target {
-                        flush_input(procs, fd, &mut conn, &mut out)?;
+                        flush_input(procs, fd, &mut outbox, conn_fd, &mut out)?;
                     }
                     continue;
                 }
@@ -644,6 +695,26 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     }
                     continue; // no reply: the exit, if any, is reported as Exited
                 }
+                Ok(Msg::Go { id }) => {
+                    match procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none()).and_then(|p| p.run.hold.take()) {
+                        Some(go) => {
+                            // SAFETY: one byte to a pipe we own: "exec now".
+                            unsafe { libc::write(go.as_raw_fd(), b"g".as_ptr().cast(), 1) };
+                            Msg::Ack.encode(&mut out);
+                        }
+                        None => Msg::Error(&format!("container {id} is not held")).encode(&mut out),
+                    }
+                }
+                Ok(Msg::SpawnKeeper { pod_id, cgroup_parent }) => match node_daemon {
+                    Some(daemon_exe) => {
+                        let root = super::keeper::keeper_root_path();
+                        match super::keeper::spawn_keeper(&root, pod_id, cgroup_parent, daemon_exe, super::keeper::SPAWN_TIMEOUT) {
+                            Ok(res) => Msg::KeeperStarted { pod_id, pid: res.pid, starttime: res.starttime }.encode(&mut out),
+                            Err(e) => Msg::Error(&e.to_string()).encode(&mut out),
+                        }
+                    }
+                    None => Msg::Error("SpawnKeeper is only supported in node mode").encode(&mut out),
+                },
                 Ok(Msg::CancelStart { id }) => {
                     // Never waits: a child still making its root is killed
                     // now, one filling a volume once the fill is done.
@@ -703,7 +774,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                                 // left to the daemon's wait.
                                 eprintln!("kiri-init: system df: {e}");
                                 kiri_proto::encode_usage(&mut out, &[] as &[String]);
-                                conn.write_all(&out)?;
+                                outbox.send_urgent(conn_fd, &out)?;
                             }
                         }
                     }
@@ -777,17 +848,23 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     continue;
                 }
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
-                    Some(_) => match super::cgroup::apply_limits(&paths.cgroup.join(id), &limits) {
-                        Ok(()) => Msg::Ack.encode(&mut out),
-                        Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
-                    },
+                    Some(pid) => {
+                        let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
+                        match super::cgroup::apply_limits(&cg, &limits) {
+                            Ok(()) => Msg::Ack.encode(&mut out),
+                            Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
+                        }
+                    }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::Freeze { id, frozen }) => match freeze_target(procs, id, frozen) {
-                    Ok(_) => match super::cgroup::freeze(&paths.cgroup.join(id), frozen) {
-                        Ok(()) => Msg::Ack.encode(&mut out),
-                        Err(e) => Msg::Error(&format!("freeze: {e}")).encode(&mut out),
-                    },
+                    Ok(pid) => {
+                        let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
+                        match super::cgroup::freeze(&cg, frozen) {
+                            Ok(()) => Msg::Ack.encode(&mut out),
+                            Err(e) => Msg::Error(&format!("freeze: {e}")).encode(&mut out),
+                        }
+                    }
                     Err(e) => Msg::Error(&e).encode(&mut out),
                 },
                 Ok(Msg::StartExec { id }) => match procs.values_mut().find(|p| p.run.id == id && p.run.container.is_none() && p.exited.is_none()) {
@@ -798,15 +875,19 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::StatsQuery { id }) => match netns_pid(procs, id) {
-                    Some(pid) => match super::cgroup::stats(&paths.cgroup.join(id), pid) {
-                        Ok(s) => Msg::ContainerStats(s).encode(&mut out),
-                        Err(e) => Msg::Error(&format!("stats: {e}")).encode(&mut out),
-                    },
+                    Some(pid) => {
+                        let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
+                        match super::cgroup::stats(&cg, pid) {
+                            Ok(s) => Msg::ContainerStats(s).encode(&mut out),
+                            Err(e) => Msg::Error(&format!("stats: {e}")).encode(&mut out),
+                        }
+                    }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::TopQuery { id }) => match live_pid(procs, id) {
-                    Some(_) => {
-                        let lines = super::cgroup::top(&paths.cgroup.join(id));
+                    Some(pid) => {
+                        let cg = procs.get(&pid).and_then(|p| p.run.cgroup()).map(std::path::Path::to_path_buf).unwrap_or_else(|| paths.cgroup.join(id));
+                        let lines = super::cgroup::top(&cg);
                         kiri_proto::encode_top(&mut out, &lines);
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
@@ -1024,7 +1105,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     }
                 }
             }
-            conn.write_all(&out)?;
+            outbox.send_urgent(conn_fd, &out)?;
         }
     }
 }
@@ -1251,7 +1332,7 @@ fn reconcile_devsync(devsync: &mut super::devsync::DevSync, procs: &HashMap<libc
 
 /// Writes as much pending input as the process will take without blocking,
 /// and tells the host how much, so it can send that much more.
-fn flush_input(procs: &mut HashMap<libc::pid_t, Proc>, fd: RawFd, conn: &mut File, out: &mut Vec<u8>) -> io::Result<()> {
+fn flush_input(procs: &mut HashMap<libc::pid_t, Proc>, fd: RawFd, outbox: &mut Outbox, conn_fd: RawFd, out: &mut Vec<u8>) -> io::Result<()> {
     let Some(p) = procs.values_mut().find(|p| p.run.stdin.as_ref().is_some_and(|f| f.as_raw_fd() == fd)) else { return Ok(()) };
     let mut consumed = 0usize;
     while !p.input.is_empty() {
@@ -1276,7 +1357,7 @@ fn flush_input(procs: &mut HashMap<libc::pid_t, Proc>, fd: RawFd, conn: &mut Fil
     if consumed > 0 {
         out.clear();
         Msg::InputConsumed { id: &p.run.id, bytes: consumed as u32 }.encode(out);
-        conn.write_all(out)?;
+        outbox.send_urgent(conn_fd, out)?;
     }
     Ok(())
 }
@@ -1436,26 +1517,45 @@ fn drain_signals(fd: &OwnedFd) {
     while unsafe { libc::read(fd.as_raw_fd(), info.as_mut_ptr().cast(), info.len()) } > 0 {}
 }
 
-/// Reports an exited process to the host, then tears it down. `listener`:
-/// whether its 127.0.0.11 server goes too (not when `admit` evicts it: the
-/// server under that pid may be the new process's by then).
-fn finish(conn: &mut File, dns: &mut super::dns::Dns, procs: &HashMap<libc::pid_t, Proc>, p: Proc, listener: bool) -> io::Result<()> {
+/// Reports an exited process to the host through the non-blocking outbox
+/// (exits are always queued, even when output back-pressure is active).
+fn report_exit(outbox: &mut Outbox, conn_fd: RawFd, p: &Proc) -> io::Result<()> {
     let (code, reaped_ns) = p.exited.unwrap_or((128 + libc::SIGKILL, sys::boottime_ns()));
     let mut out = Vec::new();
     let oom_killed = container::oom_killed(&p.run);
     Msg::Exited(Exited { id: &p.run.id, code, setup_ns: p.cloned_ns - p.received_ns, run_ns: reaped_ns - p.cloned_ns, oom_killed })
         .encode(&mut out);
-    conn.write_all(&out)?;
+    outbox.send_urgent(conn_fd, &out)
+}
+
+/// Unregisters an exited container's bridge DNS entries and, when `listener`
+/// is true, drops its 127.0.0.11 DNS listener.
+fn cleanup_dns(dns: &mut super::dns::Dns, p: &Proc, listener: bool) {
     for (bridge, ip) in &p.run.dns_entries {
         dns.unregister(bridge, *ip);
     }
     if listener {
         dns.drop_container(p.run.pid);
     }
+}
+
+/// Tears down an exited container's mounts and cgroup, keeping its network
+/// namespace alive if another running container still shares it.
+fn teardown_proc(procs: &HashMap<libc::pid_t, Proc>, p: &Proc) {
     // A container still running in its network namespace keeps that
     // alive (its execs went with its PID namespace and count as 0).
     let shared = p.run.netns != 0 && procs.values().any(|o| o.exited.is_none() && o.run.netns == p.run.netns);
     container::teardown(&p.run, shared);
+}
+
+/// Reports an exited process to the host, removes its DNS entries, then tears
+/// it down. `listener`: whether its 127.0.0.11 server goes too (not when
+/// `admit` evicts it: the server under that pid may be the new process's by
+/// then).
+fn finish(outbox: &mut Outbox, conn_fd: RawFd, dns: &mut super::dns::Dns, procs: &HashMap<libc::pid_t, Proc>, p: Proc, listener: bool) -> io::Result<()> {
+    report_exit(outbox, conn_fd, &p)?;
+    cleanup_dns(dns, &p, listener);
+    teardown_proc(procs, &p);
     Ok(())
 }
 
@@ -1470,11 +1570,12 @@ const LAST_OUTPUT_MAX: usize = 1 << 20;
 /// replaced silently, its exit was never reported (a `docker wait` or exec
 /// hung) and its mounts, cgroup and DNS names stayed (#324). It is
 /// finished first, with the output it still has buffered.
-fn admit(conn: &mut File, dns: &mut super::dns::Dns, procs: &mut HashMap<libc::pid_t, Proc>, new: Proc) -> io::Result<()> {
+fn admit(outbox: &mut Outbox, conn_fd: RawFd, dns: &mut super::dns::Dns, procs: &mut HashMap<libc::pid_t, Proc>, new: Proc) -> io::Result<()> {
     let pid = new.run.pid;
     if let Some(mut old) = procs.remove(&pid) {
         let mut chunk = vec![0u8; MAX_OUTPUT_CHUNK];
         let mut out = Vec::new();
+        let overhead = OUTPUT_FRAME_OVERHEAD + old.run.id.len();
         for (stream, fd) in [(Stream::Stdout, old.run.stdout.take()), (Stream::Stderr, old.run.stderr.take())] {
             let Some(fd) = fd else { continue };
             // Only what is in the pipe already. A process the old one left
@@ -1486,19 +1587,23 @@ fn admit(conn: &mut File, dns: &mut super::dns::Dns, procs: &mut HashMap<libc::p
             }
             let mut left = LAST_OUTPUT_MAX;
             while left > 0 {
+                let room = outbox.output_room(overhead);
+                if room == 0 {
+                    break;
+                }
                 // SAFETY: reading into a buffer we own from a descriptor we
                 // own, made non-blocking just above.
-                let got = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len().min(left)) };
+                let got = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len().min(left).min(room)) };
                 if got <= 0 {
                     break;
                 }
                 left -= got as usize;
                 out.clear();
                 Msg::Output { id: &old.run.id, stream, data: &chunk[..got as usize] }.encode(&mut out);
-                conn.write_all(&out)?;
+                let _ = outbox.send_output(conn_fd, &out)?;
             }
         }
-        finish(conn, dns, procs, old, false)?;
+        finish(outbox, conn_fd, dns, procs, old, false)?;
     }
     procs.insert(pid, new);
     Ok(())
@@ -1535,6 +1640,7 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
             super::stepssh::forget(&p.run.id);
             p.exited = Some((code, sys::boottime_ns()));
             p.tty_hup = None;
+            p.run.kill_rest();
             // Nobody will read input any more.
             p.input.clear();
             p.run.stdin = None;
@@ -1595,10 +1701,11 @@ mod running_tests {
         assert_eq!(dns.ip_upstream(kiri0_ip), Some(vec![[8, 8, 8, 8]]));
         assert!(!rename_allowed(&procs, "c1", "kiri0", kiri0_ip), "kiri0 stays disallowed for DnsRename");
 
-        let (_host, mut conn) = pipe();
+        let (_host, conn) = pipe();
+        let mut outbox = super::Outbox::new(super::CONTROLLER_BUDGET);
         let mut exited = procs.remove(&100).unwrap();
         exited.exited = Some((0, 0));
-        super::finish(&mut conn, &mut dns, &procs, exited, true).unwrap();
+        super::finish(&mut outbox, std::os::fd::AsRawFd::as_raw_fd(&conn), &mut dns, &procs, exited, true).unwrap();
         assert_eq!(dns.ip_upstream(kiri0_ip), None, "container exit cleans up kiri0 per-IP upstream");
         assert_eq!(dns.container_upstream(100), None);
     }
@@ -1741,7 +1848,8 @@ mod running_tests {
     fn a_new_process_on_a_freed_pid_finishes_the_old_one_first() {
         use kiri_proto::Msg;
         use std::io::Write;
-        let (mut host, mut conn) = pipe();
+        let (mut host, conn) = pipe();
+        let mut outbox = super::Outbox::new(super::CONTROLLER_BUDGET);
         let mut dns = super::super::dns::Dns::default();
         let mut procs = HashMap::new();
         // Exited and reaped, with output still unread when its pid is reused.
@@ -1753,7 +1861,7 @@ mod running_tests {
         old.exited = Some((3, 0));
         procs.insert(100, old);
 
-        super::admit(&mut conn, &mut dns, &mut procs, new_proc(Process::for_test("new", 100), 0, 0)).unwrap();
+        super::admit(&mut outbox, std::os::fd::AsRawFd::as_raw_fd(&conn), &mut dns, &mut procs, new_proc(Process::for_test("new", 100), 0, 0)).unwrap();
         drop(conn);
 
         assert_eq!(procs.len(), 1);
@@ -1778,14 +1886,15 @@ mod running_tests {
         held.write_all(b"bye").unwrap();
         let (done, waited) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let (mut host, mut conn) = pipe();
+            let (mut host, conn) = pipe();
+            let mut outbox = super::Outbox::new(super::CONTROLLER_BUDGET);
             let mut dns = super::super::dns::Dns::default();
             let mut procs = HashMap::new();
             let mut old = new_proc(Process::for_test("old", 100), 0, 0);
             old.run.stdout = Some(out_r);
             old.exited = Some((3, 0));
             procs.insert(100, old);
-            super::admit(&mut conn, &mut dns, &mut procs, new_proc(Process::for_test("new", 100), 0, 0)).unwrap();
+            super::admit(&mut outbox, std::os::fd::AsRawFd::as_raw_fd(&conn), &mut dns, &mut procs, new_proc(Process::for_test("new", 100), 0, 0)).unwrap();
             drop(conn);
             let mut frame = Vec::new();
             let last_words = super::read_frame(&mut host, &mut frame).unwrap() && matches!(kiri_proto::decode(&frame), Ok(Msg::Output { id: "old", data: b"bye", .. }));
@@ -1817,7 +1926,7 @@ mod running_tests {
             w.write_all(&block).unwrap();
             std::thread::spawn(move || while !stop.load(Ordering::SeqCst) && w.write_all(&block).is_ok() {})
         };
-        let (mut host, mut conn) = pipe();
+        let (mut host, conn) = pipe();
         // The daemon's end: it reads what the agent sends, as it always does.
         let reader = std::thread::spawn(move || {
             let (mut frame, mut output, mut exited) = (Vec::new(), 0usize, false);
@@ -1832,13 +1941,14 @@ mod running_tests {
         });
         let (done, waited) = std::sync::mpsc::channel();
         let agent = std::thread::spawn(move || {
+            let mut outbox = super::Outbox::new(super::CONTROLLER_BUDGET);
             let mut dns = super::super::dns::Dns::default();
             let mut procs = HashMap::new();
             let mut old = new_proc(Process::for_test("old", 100), 0, 0);
             old.run.stdout = Some(out_r);
             old.exited = Some((0, 0));
             procs.insert(100, old);
-            super::admit(&mut conn, &mut dns, &mut procs, new_proc(Process::for_test("new", 100), 0, 0)).unwrap();
+            super::admit(&mut outbox, std::os::fd::AsRawFd::as_raw_fd(&conn), &mut dns, &mut procs, new_proc(Process::for_test("new", 100), 0, 0)).unwrap();
             let _ = done.send(procs[&100].run.id.clone());
         });
         let got = waited.recv_timeout(std::time::Duration::from_secs(10));
@@ -1850,6 +1960,62 @@ mod running_tests {
         assert_eq!(got, Ok("new".to_owned()), "the new process is taken in while the writer is still writing");
         assert!(exited, "the old one's exit goes out");
         assert!(output > 0 && output <= super::LAST_OUTPUT_MAX, "its buffered output goes out, up to the limit: {output}");
+    }
+
+    /// When the daemon is stopped (socket send buffer full), reporting a
+    /// process exit must not block the agent loop, and the queued exit must
+    /// arrive intact once the daemon resumes reading.
+    #[test]
+    fn finish_does_not_block_when_daemon_socket_is_full() {
+        use kiri_proto::Msg;
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (mut host, conn) = UnixStream::pair().unwrap();
+        let conn_fd = conn.as_raw_fd();
+        // Fill the socket send buffer so any blocking write stalls.
+        let mut pad_bytes = 0usize;
+        let pad = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::send(conn_fd, pad.as_ptr().cast(), pad.len(), libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+            if n > 0 {
+                pad_bytes += n as usize;
+            } else {
+                break;
+            }
+        }
+        assert!(pad_bytes > 0);
+
+        let mut outbox = super::Outbox::new(super::CONTROLLER_BUDGET);
+        let mut dns = super::super::dns::Dns::default();
+        let procs = HashMap::new();
+        let mut p = new_proc(Process::for_test("stalled-exit", 100), 0, 0);
+        p.exited = Some((7, 0));
+
+        let t0 = std::time::Instant::now();
+        super::finish(&mut outbox, conn_fd, &mut dns, &procs, p, true).unwrap();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200), "finish blocked on a full daemon socket");
+        assert!(!outbox.is_empty(), "exit frame must stay queued until the daemon reads");
+
+        // Daemon resumes reading: drain padding, flush outbox, verify Exited(7).
+        let reader = std::thread::spawn(move || {
+            let mut skip = vec![0u8; pad_bytes];
+            host.read_exact(&mut skip).unwrap();
+            let mut frame = Vec::new();
+            let mut host_file = std::fs::File::from(std::os::fd::OwnedFd::from(host));
+            assert!(super::read_frame(&mut host_file, &mut frame).unwrap());
+            match kiri_proto::decode(&frame).unwrap() {
+                Msg::Exited(e) => (e.id.to_owned(), e.code),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !outbox.flush(conn_fd).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "outbox did not flush after daemon resumed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        drop(conn);
+        assert_eq!(reader.join().unwrap(), ("stalled-exit".to_owned(), 7));
     }
 
     #[test]
@@ -1888,6 +2054,8 @@ mod running_tests {
             containers: "/c".into(),
             cgroup: "/g".into(),
             cgroup_root: "/sys/fs/cgroup".into(),
+            run_dir: "/run/kiri".into(),
+            record_extra_cgroups: false,
         };
         procs.insert(300, new_proc(Process::starting_for_test("c1", 300, r.into(), None), 0, 0));
         assert_eq!(super::running_rootfs(&procs, &paths, "c1"), Some("/c/c1/rootfs".into()), "not /proc/300/root, which is the agent's own root");

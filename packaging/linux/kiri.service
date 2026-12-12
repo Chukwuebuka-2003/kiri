@@ -29,7 +29,8 @@ LimitCORE=infinity
 TasksMax=infinity
 # Not docker.service's KillMode=process: nothing of the engine outlives it
 # (containers stop with it). Nor its OOMScoreAdjust=-500: containers would
-# inherit it, where Docker gives a container 0.
+# inherit it, where Docker gives a container 0. On a Kubernetes node,
+# kiri.service.d/node.conf (`kiri node enable`) sets KillMode=process.
 KillMode=mixed
 Restart=on-failure
 # Tools that ignore docker contexts (docker-py, Go's client.FromEnv,

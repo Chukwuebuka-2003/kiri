@@ -70,13 +70,16 @@ const CAP_SYS_TIME: u32 = 25;
 const CAP_PERFMON: u32 = 38;
 const CAP_BPF: u32 = 39;
 
+const CLONE_NEWTIME: libc::c_int = 0x0000_0080;
+
 const NS_FLAGS: u32 = (libc::CLONE_NEWNS
     | libc::CLONE_NEWUTS
     | libc::CLONE_NEWIPC
     | libc::CLONE_NEWUSER
     | libc::CLONE_NEWPID
     | libc::CLONE_NEWNET
-    | libc::CLONE_NEWCGROUP) as u32;
+    | libc::CLONE_NEWCGROUP
+    | CLONE_NEWTIME) as u32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -133,6 +136,7 @@ mod i386 {
     pub const SYS_SOCKET: u32 = 1;
     pub const SYS_SOCKETPAIR: u32 = 8;
     pub const IOPL: u32 = 110;
+    pub const MODIFY_LDT: u32 = 123;
     pub const VHANGUP: u32 = 111;
     pub const SWAPOFF: u32 = 115;
     pub const CLONE: u32 = 120;
@@ -279,6 +283,8 @@ fn denied() -> Vec<DeniedRule> {
         rule!(SYS_ioperm, [i386::IOPERM], Some(CAP_SYS_RAWIO)),
         #[cfg(target_arch = "x86_64")]
         rule!(SYS_iopl, [i386::IOPL], Some(CAP_SYS_RAWIO)),
+        #[cfg(target_arch = "x86_64")]
+        rule!(SYS_modify_ldt, [i386::MODIFY_LDT], None),
     ]
 }
 
@@ -477,7 +483,7 @@ pub fn check(program: &[u8]) -> io::Result<()> {
 /// host boundary; what it execs inherits it. Needs CAP_SYS_ADMIN (or
 /// no_new_privs), so it runs before the user switch.
 pub fn install(caps: Option<u64>) -> io::Result<()> {
-    set_filter(&caps.map_or_else(boundary, program))
+    set_filter(&caps.map_or_else(boundary, program), SECCOMP_FILTER_FLAG_SPEC_ALLOW)
 }
 
 /// Installs a profile the daemon compiled together with the host boundary:
@@ -486,30 +492,39 @@ pub fn install(caps: Option<u64>) -> io::Result<()> {
 /// last, so the profile's `seccomp()` call is the only one it is not
 /// installed under: a profile that denies `seccomp` (or kills on it) still
 /// starts, and the container sees exactly one call, as under runc.
-pub fn install_profile(program: &[u8]) -> io::Result<()> {
+pub fn install_profile(program: &[u8], spec_allow: bool) -> io::Result<()> {
     let program = decode(program)?;
-    set_filter(&boundary())?;
-    set_filter(&program)
+    set_filter(&boundary(), SECCOMP_FILTER_FLAG_SPEC_ALLOW)?;
+    set_filter(&program, profile_flags(spec_allow))
 }
 
 /// Only the host boundary, for a container whose profile follows later
 /// (`install_late`): under no-new-privileges runc installs the profile as
 /// late as it can, just before the program starts.
 pub fn install_boundary() -> io::Result<()> {
-    set_filter(&boundary())
+    set_filter(&boundary(), SECCOMP_FILTER_FLAG_SPEC_ALLOW)
 }
 
 /// A profile the daemon compiled, on top of what is installed already. With
 /// no-new-privileges set it needs no capability, so it can wait until the
 /// user is switched and the capabilities are dropped, right before execve.
-pub fn install_late(program: &[u8]) -> io::Result<()> {
-    set_filter(&decode(program)?)
+pub fn install_late(program: &[u8], spec_allow: bool) -> io::Result<()> {
+    set_filter(&decode(program)?, profile_flags(spec_allow))
 }
 
-fn set_filter(insns: &[Insn]) -> io::Result<()> {
+/// The flags a container's own program is installed with. The default
+/// filter and the host boundary always take `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
+/// (Kiri's choice for its own filters, as Docker's default profile lists
+/// it); a CRI Localhost profile only when its `flags` list it, as runc does
+/// (`run_flags::PROFILE_NO_SPEC_ALLOW` says it does not).
+fn profile_flags(spec_allow: bool) -> libc::c_ulong {
+    if spec_allow { SECCOMP_FILTER_FLAG_SPEC_ALLOW } else { 0 }
+}
+
+fn set_filter(insns: &[Insn], flags: libc::c_ulong) -> io::Result<()> {
     let prog = Prog { len: insns.len() as u16, filter: insns.as_ptr() };
     // SAFETY: a valid sock_fprog whose instructions outlive the call.
-    let ret = unsafe { libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, SECCOMP_FILTER_FLAG_SPEC_ALLOW, &prog as *const Prog) };
+    let ret = unsafe { libc::syscall(libc::SYS_seccomp, 1 /* SECCOMP_SET_MODE_FILTER */, flags, &prog as *const Prog) };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }

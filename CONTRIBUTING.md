@@ -33,6 +33,9 @@ guest needs `cargo xtask kernel`, `cargo xtask disk` and `cargo xtask guest`
 once; see the README.
 
 `tests/e2e.sh` only removes containers, networks and volumes it created.
+From a source tree it refuses the Kiri in `~/.kiri` (usually the installed
+one): run it with a Dev app's context (`DOCKER_CONTEXT=kiri-dev`), or set
+`E2E_USE_DOT_KIRI=1` to test `~/.kiri` on purpose.
 
 `tests/e2e.sh` runs on macOS, on a Linux host and in WSL 2, and asks the
 engine which one it is talking to. A check for a feature another system has

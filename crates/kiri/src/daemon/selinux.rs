@@ -160,22 +160,127 @@ pub fn validate_ident(what: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_mcs_cat(tok: &str) -> bool {
+    let parse_one = |s: &str| -> Option<u16> {
+        let digits = s.strip_prefix('c')?;
+        if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u16 = digits.parse().ok()?;
+        (n < MCS_CATEGORIES).then_some(n)
+    };
+    match tok.split_once('.') {
+        None => parse_one(tok).is_some(),
+        Some((a, b)) => match (parse_one(a), parse_one(b)) {
+            (Some(lo), Some(hi)) => lo <= hi,
+            _ => false,
+        },
+    }
+}
+
+fn valid_mls_half(half: &str) -> bool {
+    let (sens, cats) = match half.split_once(':') {
+        Some((s, c)) => (s, Some(c)),
+        None => (half, None),
+    };
+    let Some(s_digits) = sens.strip_prefix('s') else { return false };
+    if s_digits.is_empty() || s_digits.len() > 5 || !s_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match cats {
+        None => true,
+        Some(c) if c.is_empty() => false,
+        Some(c) => c.split(',').all(valid_mcs_cat),
+    }
+}
+
 /// Validates an MLS/MCS level (`s0`, `s0:c12,c34`, `s0-s0:c0.c1023`):
-/// non-empty, `<= 128` bytes, ASCII `[A-Za-z0-9._:,-]` only, with non-empty
-/// colon and comma segments so quotes, `=`, whitespace, slashes, and control
-/// characters can never enter a `context="..."` mount option.
+/// enforces SELinux sensitivity + category syntax (`s<N>[:c<N>[.c<M>](,...)*]`,
+/// optionally `-high`) so malformed levels such as `s0,c4,c5` and mount-option
+/// injection characters are strictly rejected.
 pub fn validate_level(val: &str) -> Result<(), String> {
-    if val.is_empty()
-        || val.len() > 128
-        || !val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'-'))
-        || val.starts_with([':', ',', '-'])
-        || val.ends_with([':', ',', '-'])
-        || val.split(':').any(str::is_empty)
-        || val.split(',').any(str::is_empty)
-    {
+    if val.is_empty() || val.len() > 128 {
+        return Err(format!("invalid SELinux level {val:?}"));
+    }
+    let ok = match val.split_once('-') {
+        None => valid_mls_half(val),
+        Some((lo, hi)) => !hi.contains('-') && valid_mls_half(lo) && valid_mls_half(hi),
+    };
+    if !ok {
         return Err(format!("invalid SELinux level {val:?}"));
     }
     Ok(())
+}
+
+/// Validates a full SELinux security context against the loaded kernel policy
+/// via `/sys/fs/selinux/context` (matching `libselinux` `security_check_context`).
+/// No-op on non-Linux hosts or when SELinux is not confining.
+pub fn validate_context_in_kernel(ctx: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !host().confines() {
+            return Ok(());
+        }
+        use std::io::Write;
+        let mut f = match std::fs::OpenOptions::new().write(true).open("/sys/fs/selinux/context") {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Ok(()),
+        };
+        let mut payload = Vec::with_capacity(ctx.len() + 1);
+        payload.extend_from_slice(ctx.as_bytes());
+        payload.push(0);
+        f.write_all(&payload)
+            .map_err(|e| format!("SELinux context {ctx:?} is not valid in host policy: {e}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ctx;
+        Ok(())
+    }
+}
+
+/// Validates optional CRI `SELinuxOption` components against the host's loaded
+/// SELinux policy when SELinux is confining, filling omitted fields from
+/// `policy.process`.
+pub fn validate_cri_options(
+    user: &str,
+    role: &str,
+    kind: &str,
+    level: &str,
+) -> Result<(), String> {
+    if user.is_empty() && role.is_empty() && kind.is_empty() && level.is_empty() {
+        return Ok(());
+    }
+    let Some(policy) = host().policy() else {
+        return Ok(());
+    };
+    let full = Context {
+        user: if user.is_empty() { policy.process.user.clone() } else { user.to_owned() },
+        role: if role.is_empty() { policy.process.role.clone() } else { role.to_owned() },
+        kind: if kind.is_empty() { policy.process.kind.clone() } else { kind.to_owned() },
+        level: if level.is_empty() { policy.process.level.clone() } else { level.to_owned() },
+    };
+    validate_context_in_kernel(&full.to_string())
+}
+
+/// Super-privileged container process label (`system_u:system_r:spc_t:s0`) for
+/// privileged CRI containers on SELinux-confining hosts (matching containerd
+/// and CRI-O). Returns `None` when SELinux is not confining or when the live
+/// kernel policy does not define `spc_t`.
+pub fn spc_process_label(host: &Host) -> Option<String> {
+    let policy = host.policy()?;
+    let ctx = Context {
+        user: policy.process.user.clone(),
+        role: policy.process.role.clone(),
+        kind: "spc_t".to_owned(),
+        level: "s0".to_owned(),
+    }
+    .to_string();
+    if std::ptr::eq(host, self::host()) && validate_context_in_kernel(&ctx).is_err() {
+        return None;
+    }
+    Some(ctx)
 }
 
 /// Parsed `--security-opt label=...` (`label:` too) settings.
@@ -870,6 +975,9 @@ mod tests {
             "label=level:s0,uid=0",
             "label=level:s0,",
             "label=level:,c1",
+            "label=level:s0,c4,c5",
+            "label=level:s0:c1024",
+            "label=level:s0:c5.c2",
             "label=level:s0:c1\nc2",
             "label=type:has space",
         ] {

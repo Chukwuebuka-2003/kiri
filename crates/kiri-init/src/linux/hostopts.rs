@@ -65,6 +65,29 @@ pub enum IpcMode {
     Container(String),
 }
 
+/// Supplementary group resolution policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupsPolicy {
+    /// Docker default: merge `/etc/group` entries unless the user string
+    /// explicitly specifies `:group`.
+    #[default]
+    Docker,
+    /// Kubernetes CRI `Merge`: always merge `/etc/group` memberships for the
+    /// user's UID in addition to the primary GID and explicit `GroupAdd`.
+    Merge,
+    /// Kubernetes CRI `Strict`: never merge `/etc/group` memberships; keep
+    /// only the primary GID and explicit `GroupAdd`.
+    Strict,
+}
+
+/// One Linux user-namespace UID or GID mapping (`<container_id> <host_id> <length>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdMap {
+    pub container_id: u32,
+    pub host_id: u32,
+    pub length: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct HostOpts {
     /// (RLIMIT_* resource, soft, hard); u64::MAX is unlimited.
@@ -74,6 +97,8 @@ pub struct HostOpts {
     pub rules: Vec<Rule>,
     /// `--group-add`: names (looked up in the container's /etc/group) or ids.
     pub groups: Vec<String>,
+    /// Supplementary group resolution policy (`Docker`, CRI `Merge`, or CRI `Strict`).
+    pub groups_policy: GroupsPolicy,
     /// `MaskedPaths` and `ReadonlyPaths` when the API set them; `None` keeps
     /// the default (Docker's lists, or nothing for a privileged container).
     pub masked: Option<Vec<CString>>,
@@ -100,6 +125,57 @@ pub struct HostOpts {
     pub selinux_mount: Option<String>,
     /// SELinux shared file label (`system_u:object_r:container_file_t:s0`).
     pub selinux_shared: Option<String>,
+    /// Absolute cgroupfs parent path beneath `/sys/fs/cgroup` (Piece 3f-1b).
+    pub cgroup_parent: Option<String>,
+    /// Keeper-side CRI log target `(root_path, root_dev, root_ino, rel_path)`
+    /// resolved once by the daemon at container start (Pieces 3l-1, 3l-2).
+    pub cri_log: Option<CriLogSpec>,
+    /// Explicit `oom_score_adj` written to `/proc/<pid>/oom_score_adj`
+    /// (`-1000..=1000`, Piece 3f-2). Required so CRI containers do not inherit
+    /// a keeper's `-999` score.
+    pub oom_score_adj: Option<i32>,
+    /// Additional allowlisted cgroup v2 unified control files (`memory.oom.group`,
+    /// `memory.min`, `memory.low`, `memory.high`, `memory.swap.max`, `cpu.weight`).
+    pub cgroup_unified: Vec<(String, String)>,
+    /// User-namespace UID/GID mappings for Kubernetes `hostUsers: false` pods.
+    pub userns_uids: Vec<IdMap>,
+    pub userns_gids: Vec<IdMap>,
+    /// Join the pod holder's user namespace (resolved via `net.uts_join_pid`)
+    /// instead of creating a new user namespace.
+    pub userns_join: bool,
+}
+
+impl HostOpts {
+    /// Returns the host `(uid, gid)` mapped to container `0:0` when a valid
+    /// user-namespace mapping is configured.
+    pub fn mapped_root(&self) -> Option<(u32, u32)> {
+        let uid0 = self.userns_uids.iter().find_map(|m| {
+            (m.container_id == 0 && m.length > 0).then_some(m.host_id)
+        })?;
+        let gid0 = self.userns_gids.iter().find_map(|m| {
+            (m.container_id == 0 && m.length > 0).then_some(m.host_id)
+        })?;
+        Some((uid0, gid0))
+    }
+
+    /// Formats `/proc/<pid>/uid_map` or `gid_map` contents.
+    pub fn format_id_map(maps: &[IdMap]) -> String {
+        let mut out = String::new();
+        for m in maps {
+            out.push_str(&format!("{} {} {}\n", m.container_id, m.host_id, m.length));
+        }
+        out
+    }
+}
+
+/// Validated CRI log file specification passed in `RunSpec.opts` as
+/// `cri_log\t<root>\t<dev>\t<ino>\t<rel>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriLogSpec {
+    pub root: String,
+    pub dev: u64,
+    pub ino: u64,
+    pub rel: String,
 }
 
 fn bad(line: &str) -> io::Error {
@@ -182,10 +258,81 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
             ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
             ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),
+            ["cgroup_parent", p] => {
+                let norm = validate_cgroup_parent(p).ok_or_else(|| bad(line))?;
+                o.cgroup_parent = Some(norm);
+            }
+            ["cri_log", root, dev, ino, rel] => {
+                if !root.starts_with('/')
+                    || root.contains('\0')
+                    || rel.is_empty()
+                    || rel.starts_with('/')
+                    || rel.contains('\0')
+                    || rel.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+                {
+                    return Err(bad(line));
+                }
+                let dev: u64 = dev.parse().map_err(|_| bad(line))?;
+                let ino: u64 = ino.parse().map_err(|_| bad(line))?;
+                o.cri_log = Some(CriLogSpec { root: (*root).to_owned(), dev, ino, rel: (*rel).to_owned() });
+            }
+            ["oom_score_adj", val] => {
+                let adj: i32 = val.parse().map_err(|_| bad(line))?;
+                if !(-1000..=1000).contains(&adj) {
+                    return Err(bad(line));
+                }
+                o.oom_score_adj = Some(adj);
+            }
+            ["groups_policy", "merge"] => o.groups_policy = GroupsPolicy::Merge,
+            ["groups_policy", "strict"] => o.groups_policy = GroupsPolicy::Strict,
+            ["userns_join", "1"] => o.userns_join = true,
+            ["userns_uid", c, h, l] | ["userns_gid", c, h, l] => {
+                let is_uid = line.starts_with("userns_uid\t");
+                let (Some(cid), Some(hid), Some(len)) = (parse_strict_id(c), parse_strict_id(h), parse_strict_id(l)) else {
+                    return Err(bad(line));
+                };
+                if len == 0 || cid.checked_add(len).is_none() || hid.checked_add(len).is_none() {
+                    return Err(bad(line));
+                }
+                let entry = IdMap { container_id: cid, host_id: hid, length: len };
+                let list = if is_uid { &mut o.userns_uids } else { &mut o.userns_gids };
+                if list.len() >= 340 {
+                    return Err(bad(line));
+                }
+                list.push(entry);
+            }
+            ["cgroup_unified", key, val] => {
+                let ok = is_allowed_unified(key, val);
+                if !ok {
+                    return Err(bad(line));
+                }
+                o.cgroup_unified.push(((*key).to_owned(), (*val).to_owned()));
+            }
             _ => return Err(bad(line)),
         }
     }
     Ok(o)
+}
+
+/// Validates and normalizes an absolute cgroup parent path beneath `/sys/fs/cgroup`.
+pub fn validate_cgroup_parent(raw: &str) -> Option<String> {
+    if !raw.starts_with('/') || raw.len() > 512 || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        segs.push(seg);
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", segs.join("/")))
 }
 
 /// A profile name the kernel can be asked for: printable, no spaces (the
@@ -220,13 +367,121 @@ fn kvm_module_for_cpuinfo(cpuinfo: &str) -> Option<&'static str> {
     None
 }
 
+/// Validates a Linux cgroup v2 `cpuset.cpus` or `cpuset.mems` list such as
+/// `"0"`, `"0-3"`, or `"0,2-3"`.
+pub fn valid_cpuset(val: &str) -> bool {
+    if val.is_empty() || val.len() > 256 {
+        return false;
+    }
+    for part in val.split(',') {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if a.is_empty()
+                || b.is_empty()
+                || !a.bytes().all(|c| c.is_ascii_digit())
+                || !b.bytes().all(|c| c.is_ascii_digit())
+            {
+                return false;
+            }
+            let (Ok(start), Ok(end)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
+        } else {
+            if !part.bytes().all(|c| c.is_ascii_digit()) || part.parse::<u32>().is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validates a cgroup v2 `hugetlb.<page_size>.max` key (e.g. `hugetlb.2MB.max`,
+/// `hugetlb.1GB.max`, `hugetlb.64KB.max`).
+pub fn valid_hugetlb_key(key: &str) -> bool {
+    let Some(size) = key.strip_prefix("hugetlb.").and_then(|rest| rest.strip_suffix(".max")) else {
+        return false;
+    };
+    if size.is_empty() || size.len() > 16 {
+        return false;
+    }
+    let Some(digits) = size
+        .strip_suffix("KB")
+        .or_else(|| size.strip_suffix("MB"))
+        .or_else(|| size.strip_suffix("GB"))
+    else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u32>().is_ok_and(|n| n > 0)
+}
+
+/// Whether a cgroup v2 unified `(key, val)` pair is allowlisted and valid.
+pub fn is_allowed_unified(key: &str, val: &str) -> bool {
+    match key {
+        "memory.oom.group" => matches!(val, "0" | "1"),
+        "memory.min" | "memory.low" | "memory.high" | "memory.swap.max" => val == "max" || val.parse::<u64>().is_ok(),
+        "cpu.weight" => val.parse::<u64>().is_ok_and(|w| (1..=10_000).contains(&w)),
+        "cpuset.cpus" | "cpuset.mems" => valid_cpuset(val),
+        k if valid_hugetlb_key(k) => val == "max" || val.parse::<u64>().is_ok(),
+        _ => false,
+    }
+}
+
+/// Strict Linux UID/GID parser for `/etc/passwd` and `/etc/group` columns:
+/// ASCII digits only, strictly `< u32::MAX` (rejects `+0`, `-1`, `u32::MAX`).
+pub(super) fn parse_strict_id(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&v| v < u32::MAX)
+}
+
 /// The nodes `--device` asks for and the rules that let the container use
-/// them. A directory adds every device below it, as Docker does.
-pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
+/// them. When `privileged` is false, directories, symlinks escaping `/dev` (or
+/// `/var/lib/kubelet` for CSI raw block volumes), paths outside those roots,
+/// and direct `/dev/` block devices are refused so unprivileged containers
+/// cannot escalate into host disks or `/dev/` walks.
+pub fn resolve_devices(opts: &HostOpts, privileged: bool) -> io::Result<(Vec<Node>, Vec<Rule>)> {
     let mut nodes = Vec::new();
     let mut rules = opts.rules.clone();
     for d in &opts.devices {
-        let access = devices::access_bits(&d.perms).unwrap_or(devices::MKNOD | devices::READ | devices::WRITE);
+        let access = devices::access_bits(&d.perms).ok_or_else(|| gather_error(&d.host, "invalid device permissions"))?;
+        let mut kubelet_csi_device = false;
+        if !privileged {
+            let cp = Path::new(&d.container);
+            if !d.container.starts_with("/dev/") || d.container == "/dev/" || cp.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(gather_error(&d.container, "unprivileged container device path must be under /dev"));
+            }
+            let hp = Path::new(&d.host);
+            let has_parent = hp.components().any(|c| matches!(c, std::path::Component::ParentDir));
+            if d.host.starts_with("/dev/") && d.host != "/dev/" && !has_parent {
+                if let Ok(canon) = fs::canonicalize(hp) {
+                    if !canon.starts_with("/dev/") {
+                        return Err(gather_error(&d.host, "device symlink escapes /dev"));
+                    }
+                }
+            } else if d.host.starts_with("/var/lib/kubelet/") && d.host != "/var/lib/kubelet/" && !has_parent {
+                // CSI raw block volume (`volumeDevices`) prepared by root kubelet:
+                // verify the canonical target stays strictly inside `/var/lib/kubelet`
+                // so a symlink cannot escape to `/dev/vda` or another host disk.
+                let base = fs::canonicalize("/var/lib/kubelet")
+                    .map_err(|e| gather_error(&d.host, errno_text(&e)))?;
+                let canon = fs::canonicalize(hp)
+                    .map_err(|e| gather_error(&d.host, errno_text(&e)))?;
+                if !canon.starts_with(&base) || canon == base {
+                    return Err(gather_error(&d.host, "device symlink escapes /var/lib/kubelet"));
+                }
+                kubelet_csi_device = true;
+            } else {
+                return Err(gather_error(&d.host, "unprivileged device path must be under /dev"));
+            }
+        }
         if d.host == "/dev/kvm"
             && fs::metadata(&d.host).is_err()
             && let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo")
@@ -237,13 +492,24 @@ pub fn resolve_devices(opts: &HostOpts) -> io::Result<(Vec<Node>, Vec<Rule>)> {
         let meta = fs::metadata(&d.host).map_err(|e| gather_error(&d.host, errno_text(&e)))?;
         let mut found = Vec::new();
         if meta.is_dir() {
+            if !privileged {
+                return Err(gather_error(&d.host, "device directory passthrough requires a privileged container"));
+            }
             walk(Path::new(&d.host), Path::new(&d.container), &mut found)?;
         } else if meta.file_type().is_char_device() || meta.file_type().is_block_device() {
+            if !privileged && meta.file_type().is_block_device() {
+                if !(kubelet_csi_device && meta.uid() == 0) {
+                    return Err(gather_error(&d.host, "block device passthrough requires a privileged container"));
+                }
+            }
             found.push((d.container.clone(), meta));
         } else {
             return Err(gather_error(&d.host, "not a device node"));
         }
         for (target, m) in found {
+            if !privileged && m.file_type().is_block_device() && !(kubelet_csi_device && m.uid() == 0) {
+                return Err(gather_error(&d.host, "block device passthrough requires a privileged container"));
+            }
             let (major, minor) = (libc::major(m.rdev()) as u32, libc::minor(m.rdev()) as u32);
             let kind = if m.file_type().is_block_device() { 1 } else { 2 };
             rules.push(Rule { kind, major: Some(major), minor: Some(minor), access });
@@ -428,29 +694,32 @@ pub fn errno_text(e: &io::Error) -> String {
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or(s)
 }
 
-/// The supplementary groups for a user, as Docker gives them: the user's
-/// own group `gid` first, then, read from the container's /etc/passwd and
-/// /etc/group as runc does, every group that lists the user, unless the run
-/// named a group (`user:group`), then `--group-add`.
-pub fn supplementary_groups(user: &str, uid: u32, gid: u32, add: &[String]) -> io::Result<Vec<libc::gid_t>> {
-    let group_file = fs::read_to_string("/etc/group").unwrap_or_default();
-    groups_from(&group_file, user, || user_name(uid), gid, add)
+/// The supplementary groups for a user: the user's own group `gid` first,
+/// then (depending on `policy`) `/etc/group` memberships, then `--group-add`.
+pub fn supplementary_groups(user: &str, uid: u32, gid: u32, add: &[String], policy: GroupsPolicy) -> io::Result<Vec<libc::gid_t>> {
+    let group_file = user_db("/etc/group")?.unwrap_or_default();
+    groups_from(&group_file, user, || user_name(uid), gid, add, policy)
 }
 
 /// [`supplementary_groups`] over `group_file`'s text; `uid_name` gives the
 /// name /etc/passwd has for a numeric user.
-fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<String>, gid: u32, add: &[String]) -> io::Result<Vec<libc::gid_t>> {
+fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<String>, gid: u32, add: &[String], policy: GroupsPolicy) -> io::Result<Vec<libc::gid_t>> {
     let groups: Vec<Vec<&str>> = group_file.lines().map(|l| l.split(':').collect()).filter(|f: &Vec<&str>| f.len() >= 3).collect();
     // Docker always lists the primary group, so getgroups() includes it
     // (moby's getUser starts AdditionalGids with the user's gid).
     let mut out = vec![gid];
     let (name, group) = user.split_once(':').map_or((user, None), |(u, g)| (u, Some(g)));
-    if group.is_none() {
-        let name = if name.is_empty() || name.parse::<u32>().is_ok() { uid_name() } else { Some(name.to_owned()) };
+    let should_merge = match policy {
+        GroupsPolicy::Docker => group.is_none(),
+        GroupsPolicy::Merge => true,
+        GroupsPolicy::Strict => false,
+    };
+    if should_merge {
+        let name = if name.is_empty() || parse_strict_id(name).is_some() { uid_name() } else { Some(name.to_owned()) };
         if let Some(name) = name {
             for f in &groups {
                 if f.get(3).is_some_and(|members| members.split(',').any(|m| m.trim() == name)) {
-                    if let Ok(gid) = f[2].parse() {
+                    if let Some(gid) = parse_strict_id(f[2]) {
                         out.push(gid);
                     }
                 }
@@ -458,13 +727,16 @@ fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<S
         }
     }
     for g in add {
-        let gid = match g.parse::<u32>() {
-            Ok(id) => id,
-            Err(_) => groups
+        let rest = g.strip_prefix(['+', '-']).unwrap_or(g);
+        let looks_num = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+        let gid = if looks_num {
+            parse_strict_id(g).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("group {g}: out of range")))?
+        } else {
+            let entry = groups
                 .iter()
                 .find(|f| f[0] == g)
-                .and_then(|f| f[2].parse().ok())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unable to find group {g}: no matching entries in group file")))?,
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("unable to find group {g}: no matching entries in group file")))?;
+            parse_strict_id(entry[2]).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("group {g}: invalid gid in group file")))?
         };
         out.push(gid);
     }
@@ -473,9 +745,31 @@ fn groups_from(group_file: &str, user: &str, uid_name: impl FnOnce() -> Option<S
     Ok(out)
 }
 
+/// The largest /etc/passwd or /etc/group read (containerd's limit): an
+/// image's user database is small, and a huge one is refused rather than
+/// read into the agent's memory.
+pub const MAX_USER_DB: u64 = 10 << 20;
+
+/// A user database file of the container (cwd is its root): None if it has
+/// none, an error if it is too large.
+pub fn user_db(path: &str) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    f.take(MAX_USER_DB + 1).read_to_string(&mut text).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+    if text.len() as u64 > MAX_USER_DB {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{path} is larger than {} MiB", MAX_USER_DB >> 20)));
+    }
+    Ok(Some(text))
+}
+
 /// The name /etc/passwd gives `uid`.
 fn user_name(uid: u32) -> Option<String> {
-    let text = fs::read_to_string("/etc/passwd").ok()?;
+    let text = user_db("/etc/passwd").ok()??;
     text.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.len() >= 3 && f[2].parse() == Ok(uid)).then(|| f[0].to_owned())
@@ -502,7 +796,7 @@ mod tests {
         let group = "root:x:0:root\nwheel:x:10:root,app\napp:x:1000:\nextra:x:2000:\n";
         let groups = |user: &str, gid: u32, add: &[&str]| {
             let add: Vec<String> = add.iter().map(|g| g.to_string()).collect();
-            groups_from(group, user, || Some("app".to_owned()), gid, &add).unwrap()
+            groups_from(group, user, || Some("app".to_owned()), gid, &add, GroupsPolicy::Docker).unwrap()
         };
         // --user 1000:1000: the named group, nothing from /etc/group.
         assert_eq!(groups("1000:1000", 1000, &[]), [1000]);
@@ -512,13 +806,27 @@ mod tests {
         // --group-add beside it; a group given twice is listed once.
         assert_eq!(groups("1000:1000", 1000, &["2000", "app"]), [1000, 2000]);
         assert_eq!(groups("65534:1234", 1234, &[]), [1234]);
-        assert!(groups_from(group, "1000:1000", || None, 1000, &["nope".to_owned()]).is_err());
+        assert!(groups_from(group, "1000:1000", || None, 1000, &["nope".to_owned()], GroupsPolicy::Docker).is_err());
+        // CRI SupplementalGroupsPolicy::Strict never merges /etc/group even without `:group`.
+        assert_eq!(groups_from(group, "app", || Some("app".to_owned()), 1000, &[], GroupsPolicy::Strict).unwrap(), [1000]);
+        assert_eq!(groups_from(group, "1000", || Some("app".to_owned()), 1000, &["2000".into()], GroupsPolicy::Strict).unwrap(), [1000, 2000]);
+        // CRI SupplementalGroupsPolicy::Merge merges /etc/group even when `:group` is given.
+        assert_eq!(groups_from(group, "1000:2000", || Some("app".to_owned()), 2000, &[], GroupsPolicy::Merge).unwrap(), [10, 2000]);
     }
 
     fn list(lines: &[&str]) -> Vec<u8> {
         let mut buf = Vec::new();
         kiri_proto::encode_retain(&mut buf, lines);
         buf
+    }
+
+    #[test]
+    fn an_all_digit_group_past_32_bits_is_not_a_name() {
+        // Review 1 L1: "4294967296" fell back to a lookup by name, which an
+        // image's /etc/group could map to gid 0.
+        assert!(groups_from("", "0", || None, 0, &["4294967296".into()], GroupsPolicy::Docker).is_err());
+        assert!(groups_from("", "0", || None, 0, &["99999999999999999999".into()], GroupsPolicy::Docker).is_err());
+        assert_eq!(groups_from("", "0:0", || None, 0, &["4321".into()], GroupsPolicy::Docker).unwrap(), [0, 4321]);
     }
 
     #[test]
@@ -616,12 +924,22 @@ mod tests {
             "devsync",
             "devsync\tall",
             "devsync\tloop\textra",
+            "cgroup_parent",
+            "cgroup_parent\t",
+            "cgroup_parent\t/",
+            "cgroup_parent\trelative/path",
+            "cgroup_parent\t/kubepods/../etc",
+            "cgroup_parent\t/kubepods/./p",
             "nope",
         ] {
             let buf = list(&[bad]);
             let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
             assert!(parse(l).is_err(), "{bad}");
         }
+
+        let buf = list(&["cgroup_parent\t/kubepods/burstable/pod1/"]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        assert_eq!(parse(l).unwrap().cgroup_parent.as_deref(), Some("/kubepods/burstable/pod1"));
     }
 
     #[test]
@@ -662,5 +980,100 @@ mod tests {
         .unwrap();
         assert!(script.contains("modprobe -q kvm_intel 9>&- 2>/dev/null || true"));
         assert!(script.contains("modprobe -q kvm_amd 9>&- 2>/dev/null || true"));
+    }
+
+    #[test]
+    fn security_audit_hostopts_regressions() {
+        // M5: strict numeric ID parsing rejects signed/overflow/non-digit inputs.
+        assert_eq!(parse_strict_id("0"), Some(0));
+        assert_eq!(parse_strict_id("1000"), Some(1000));
+        for bad in ["", "+0", "-1", "4294967296", "100abc", " 0"] {
+            assert_eq!(parse_strict_id(bad), None, "{bad:?} must be rejected");
+        }
+
+        // C1: unprivileged resolve_devices rejects non-/dev paths, /dev/ directory,
+        // traversal, and invalid permissions.
+        for (hp, cp, perms) in [
+            ("/etc/passwd", "/dev/x", "r"),
+            ("/dev/", "/dev/x", "rwm"),
+            ("/dev/../etc/passwd", "/dev/x", "r"),
+            ("/dev/null", "/dev/null", "rwmx"),
+            ("/dev/null", "/dev/null", ""),
+        ] {
+            let mut opts = HostOpts::default();
+            opts.devices.push(Device {
+                host: hp.into(),
+                container: cp.into(),
+                perms: perms.into(),
+            });
+            assert!(
+                resolve_devices(&opts, false).is_err(),
+                "unprivileged device {hp}->{cp} ({perms}) must be rejected"
+            );
+        }
+
+        // Valid unprivileged char device /dev/null succeeds.
+        let mut ok_opts = HostOpts::default();
+        ok_opts.devices.push(Device {
+            host: "/dev/null".into(),
+            container: "/dev/mynull".into(),
+            perms: "rw".into(),
+        });
+        let (nodes, rules) = resolve_devices(&ok_opts, false).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(rules.len(), 1);
+
+        // Unprivileged container device path outside /dev/ is rejected.
+        let mut bad_cp = HostOpts::default();
+        bad_cp.devices.push(Device {
+            host: "/dev/null".into(),
+            container: "/etc/mynull".into(),
+            perms: "rw".into(),
+        });
+        assert!(resolve_devices(&bad_cp, false).is_err());
+
+        // groups_policy and cpuset/hugetlb unified lines parse and validate.
+        let buf = list(&[
+            "groups_policy\tstrict",
+            "cgroup_unified\tcpuset.cpus\t0,2-3",
+            "cgroup_unified\tcpuset.mems\t0",
+            "cgroup_unified\thugetlb.2MB.max\t2097152",
+        ]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        let parsed = parse(l).unwrap();
+        assert_eq!(parsed.groups_policy, GroupsPolicy::Strict);
+        assert_eq!(parsed.cgroup_unified.len(), 3);
+        for bad_line in [
+            "groups_policy\tbogus",
+            "cgroup_unified\tcpuset.cpus\t3-1",
+            "cgroup_unified\thugetlb.0MB.max\t0",
+            "cgroup_unified\thugetlb.2MB.max\t-5",
+        ] {
+            let buf = list(&[bad_line]);
+            let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+            assert!(parse(l).is_err(), "{bad_line:?} must be refused");
+        }
+
+        // User namespace mappings and join flag parse and validate.
+        let buf = list(&[
+            "userns_uid\t0\t65536\t65536",
+            "userns_gid\t0\t65536\t65536",
+            "userns_join\t1",
+        ]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        let parsed = parse(l).unwrap();
+        assert!(parsed.userns_join);
+        assert_eq!(parsed.mapped_root(), Some((65536, 65536)));
+        assert_eq!(HostOpts::format_id_map(&parsed.userns_uids), "0 65536 65536\n");
+        for bad_line in [
+            "userns_uid\t0\t65536\t0",
+            "userns_uid\t0\t4294967295\t2",
+            "userns_gid\tabc\t65536\t1",
+            "userns_join\t2",
+        ] {
+            let buf = list(&[bad_line]);
+            let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+            assert!(parse(l).is_err(), "{bad_line:?} must be refused");
+        }
     }
 }

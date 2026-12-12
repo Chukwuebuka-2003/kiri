@@ -19,6 +19,10 @@
 # Checks for another system's feature are skipped, as are those needing what
 # this setup lacks; the summary counts them by reason (`only`, `needs` below).
 #
+# Run from a source tree, the suite refuses the Kiri in ~/.kiri (context
+# `kiri`, and ./target/release/kiri, whose home it is): that is usually the
+# installed Kiri. E2E_USE_DOT_KIRI=1 says to use it anyway.
+#
 # Exits non-zero if any check fails.
 
 set -u
@@ -63,7 +67,12 @@ if [ "${KIRI_TEST_CLI:-docker}" = kiri ]; then
 fi
 if [ -z "$FEATURE" ]; then KF="$HOME/Kiri"; else KF="$HOME/Kiri $(printf %s "${FEATURE:0:1}" | tr a-z A-Z)${FEATURE:1}"; fi
 KFQ=$(printf %q "$KF")
-
+SRC_TREE=0; [ -f "$(dirname "$0")/../Cargo.toml" ] && SRC_TREE=1
+if [ "$(uname -s)" = Darwin ] && [ -z "$FEATURE" ] && [ "$SRC_TREE" = 1 ] && [ "${E2E_USE_DOT_KIRI:-0}" != 1 ]; then
+  echo "e2e: DOCKER_CONTEXT=$DOCKER_CONTEXT is the Kiri in ~/.kiri, usually the installed one." >&2
+  echo "e2e: use a Dev or feature app's context (DOCKER_CONTEXT=kiri-dev), or E2E_USE_DOT_KIRI=1 to test ~/.kiri on purpose." >&2
+  exit 2
+fi
 # t NAME EXPECTED COMMAND... : passes when the command's output (stdout+stderr,
 # trimmed) contains EXPECTED.
 t() {
@@ -2296,9 +2305,11 @@ needs buildx t compose-parallel-23-grpc "1 17 23" bash -c "pb=\$(mktemp -d) && {
 $D rmi kiri-test/built kiri-test/net kiri-test/layers65 kiri-test/nolayers >/dev/null 2>&1; rm -rf "$BD"
 
 section "registry: login, push, pull"
-REG=$(mktemp -d); export DOCKER_CONFIG_SAVED=${DOCKER_CONFIG:-}
-# A throwaway client config: no keychain, nothing of the user's touched.
-mkdir -p "$REG/cfg"; echo '{"auths":{}}' > "$REG/cfg/config.json"; ln -s ~/.docker/cli-plugins "$REG/cfg/cli-plugins"; ln -s ~/.docker/contexts "$REG/cfg/contexts"
+REG=$(mktemp -d)
+# A throwaway client config: no keychain, nothing of the user's touched. Its
+# plugins and contexts are the ones this run uses: $DOCKER_CONFIG's when set.
+CFG=${DOCKER_CONFIG:-$HOME/.docker}
+mkdir -p "$REG/cfg"; echo '{"auths":{}}' > "$REG/cfg/config.json"; ln -s "$CFG/cli-plugins" "$REG/cfg/cli-plugins"; ln -s "$CFG/contexts" "$REG/cfg/contexts"
 $D run --rm httpd:2.4-alpine htpasswd -Bbn kiriuser kiripass > "$REG/htpasswd" 2>/dev/null
 $D run -d --name reg -p 5055:5000 -v "$REG:/auth" -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=kiri -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2 >/dev/null
 ready http://localhost:5055/v2/
@@ -3317,6 +3328,8 @@ else
 fi
 t stop-signal "got USR1" bash -c "$D run -d --name sig --stop-signal USR1 alpine sh -c 'trap \"echo got USR1; exit 0\" USR1; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig >/dev/null; $D logs sig; $D rm -f sig >/dev/null"
 t stop-signal-inspect "exited (0)" bash -c "$D run -d --name sig2 --stop-signal SIGRTMIN+3 alpine sh -c 'trap \"exit 0\" 37; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig2 >/dev/null; $D ps -a --filter name=sig2 --format '{{.Status}}' | tr A-Z a-z | cut -c1-10; $D rm -f sig2 >/dev/null"
+t stop-sigterm "got TERM" bash -c "$D run -d --name sig3 alpine sh -c 'trap \"echo got TERM; exit 0\" TERM; while :; do sleep 0.1; done' >/dev/null; sleep 0.5; $D stop -t 5 sig3 >/dev/null; $D logs sig3; $D rm -f sig3 >/dev/null"
+t signals-start-clear "SigBlk:	0000000000000000 SigIgn:	0000000000000000" bash -c "$D run --rm alpine sh -c 'grep -E \"^Sig(Blk|Ign)\" /proc/self/status | tr \"\\n\" \" \" | sed \"s/ $//\"'"
 if [ "${SLOW:-0}" = 1 ] && [ -x "$KIRI" ]; then
   t machine-systemd "running" bash -c "$KQ machine create e2e-sd --image $KIRI_REG/ubuntu:24.04 --systemd >/dev/null; for i in \$(seq 60); do st=\$($KQ machine shell e2e-sd -- systemctl is-system-running < /dev/null 2>/dev/null); case \"\$st\" in running|degraded) break;; esac; sleep 3; done; echo \$st"
   t machine-systemd-stop "Exited" bash -c "$KQ machine stop e2e-sd && $KQ machine list | grep e2e-sd"

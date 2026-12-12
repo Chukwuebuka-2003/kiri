@@ -54,6 +54,34 @@ pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
     Ok(())
 }
 
+/// Applies allowlisted extra cgroup v2 unified control files (`memory.oom.group`,
+/// `memory.min`, `memory.low`, `memory.high`, `memory.swap.max`, `cpu.weight`,
+/// `cpuset.cpus`, `cpuset.mems`, `hugetlb.<size>.max`).
+/// Missing or unsupported files on a given kernel/cgroup hierarchy are skipped
+/// gracefully rather than blocking container start.
+pub fn apply_unified(dir: &Path, entries: &[(String, String)]) -> io::Result<()> {
+    if entries.is_empty() || !dir.is_dir() {
+        return Ok(());
+    }
+    for (key, val) in entries {
+        if !super::hostopts::is_allowed_unified(key, val) {
+            continue;
+        }
+        match OpenOptions::new().write(true).truncate(true).open(dir.join(key)) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(val.as_bytes()) {
+                    if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) {
+                        return Err(io::Error::new(e.kind(), format!("{key}: {e}")));
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{key}: {e}"))),
+        }
+    }
+    Ok(())
+}
+
 /// Freezes or thaws every process in the cgroup, and waits until it is so.
 pub fn freeze(dir: &Path, frozen: bool) -> io::Result<()> {
     fs::write(dir.join("cgroup.freeze"), if frozen { "1" } else { "0" })?;

@@ -56,6 +56,18 @@ case "$1" in
     ;;
   configure)
     getent group kiri >/dev/null || groupadd --system kiri
+    # On SELinux hosts with container-selinux, label kiri and kiri-init as
+    # container_runtime_exec_t so systemd starts kiri.service in
+    # container_runtime_t (matching containerd/crio/runc/podman).
+    if [ -e /sys/fs/selinux/enforce ]; then
+      if command -v semanage >/dev/null 2>&1; then
+        (semanage fcontext -a -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null \
+          || semanage fcontext -m -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null) || true
+        restorecon -F /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || true
+      elif command -v chcon >/dev/null 2>&1; then
+        chcon -t container_runtime_exec_t /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || true
+      fi
+    fi
     # NetworkManager reads conf.d when it starts or is told to: without this,
     # kiri.conf there would wait for the next boot. Guarded so chroots and
     # containers without a live NetworkManager don't block on D-Bus.
@@ -69,10 +81,27 @@ case "$1" in
       systemctl daemon-reload || true
       # An upgrade ($2 is the version it replaced) restarts a running engine
       # on the new binary, as the Mac and Windows apps do after an update.
-      # Its containers stop; those with a restart policy start again.
+      # In Kubernetes node mode, check keeper protocols first (design.md K11/3p):
+      # - same protocol: try-restart (running pods survive in their keepers)
+      # - protocol bump: leave the old Kiri running and print drain steps
       if [ -n "${2:-}" ] && systemctl is-active -q kiri.service; then
-        echo "Kiri is upgraded from $2: restarting the engine on the new version."
-        systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+        if grep -Eq '^[[:space:]]*node[[:space:]]*=[[:space:]]*true([[:space:]]|#|$)' /etc/kiri/cri.toml 2>/dev/null; then
+          if /usr/bin/kiri keeper check >/dev/null 2>&1; then
+            echo "Kiri is upgraded from $2 (node mode, compatible keeper protocol): restarting daemon (pods stay running)."
+            rm -f /run/kiri-keeper/upgrade-pending 2>/dev/null || true
+            systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+          else
+            echo "Kiri is upgraded from $2, but running pod keepers use a different protocol."
+            echo "Leaving the existing Kiri running so pods stay up. Drain this node, then restart keepers:"
+            echo "  kubectl drain <node> --ignore-daemonsets"
+            echo "  sudo kiri keeper restart"
+            mkdir -p /run/kiri-keeper 2>/dev/null || true
+            printf 'upgraded_from=%s\n' "$2" > /run/kiri-keeper/upgrade-pending 2>/dev/null || true
+          fi
+        else
+          echo "Kiri is upgraded from $2: restarting the engine on the new version."
+          systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+        fi
       fi
     fi
     stale_kiri

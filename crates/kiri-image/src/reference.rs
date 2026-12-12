@@ -102,7 +102,7 @@ impl Reference {
                     .filter(|sep| !sep.is_empty())
                     .all(valid_sep)
         };
-        if crate::config::canonical(&registry).is_none() || repository.is_empty() || !repository.split('/').all(valid_seg) {
+        if crate::config::canonical(&registry).is_none() || !valid_host(&registry) || repository.is_empty() || !repository.split('/').all(valid_seg) {
             return Err(bad());
         }
         Ok(Reference { registry, repository, reference })
@@ -146,6 +146,40 @@ impl Reference {
         let sep = if self.is_digest() { '@' } else { ':' };
         format!("{repo}{sep}{}", self.reference)
     }
+}
+
+impl Reference {
+    /// The full form containerd stores: `docker.io/library/alpine:latest`.
+    pub fn full(&self) -> String {
+        let sep = if self.is_digest() { '@' } else { ':' };
+        format!("{}/{}{sep}{}", self.registry, self.repository, self.reference)
+    }
+
+    /// The repository with its registry: `docker.io/library/alpine`.
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.registry, self.repository)
+    }
+}
+
+/// A registry host: DNS labels or a bracketed IPv6 address, and an optional port.
+fn valid_host(h: &str) -> bool {
+    let (host, port) = if let Some(rest) = h.strip_prefix('[') {
+        let Some((v6, after)) = rest.split_once(']') else { return false };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match after {
+            "" => return true,
+            p => ("x", p.strip_prefix(':').unwrap_or("-")),
+        }
+    } else {
+        match h.rsplit_once(':') {
+            Some((host, port)) => (host, port),
+            None => (h, "0"),
+        }
+    };
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !l.starts_with('-') && !l.ends_with('-');
+    !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) && host.split('.').all(label)
 }
 
 /// `localhost:5000`, `127.0.0.1:5000`, `[::1]:5000`: this machine by address
@@ -267,6 +301,13 @@ mod tests {
             &traversal,
         ] {
             assert!(Reference::parse(s).is_err(), "{s}");
+        }
+        // Paths and hosts that are not hosts.
+        for s in ["../../etc/passwd", "a/../b", "./x", "..x/y", "a..b/c", "host:port/x", "-h.io/x", "h.io/.x", "x_/y", "a/b:.tag", "[zz]:5000/x", &format!("a:{}", "t".repeat(129))] {
+            assert!(Reference::parse(s).is_err(), "{s}");
+        }
+        for s in ["a__b/c-d.e:1", "my-reg.io:5000/o/r:v1.2", "[::1]:5000/x", "localhost/x", "x---y", "127.0.0.1:5000/a"] {
+            assert!(Reference::parse(s).is_ok(), "{s}");
         }
     }
 

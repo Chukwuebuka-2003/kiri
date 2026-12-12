@@ -28,6 +28,15 @@
 //! CLOSE's data. Each start and how it went is also told to kiri-win
 //! (NOTE) for its own log. A stopped engine still runs and answers ("Kiri
 //! is stopped"), so it is never started here.
+//!
+//! Dialling (containerd's bridge only): the daemon cannot open the Windows
+//! named pipes a containerd client serves for a task's stdio. It connects
+//! to `pipe-dial.sock` beside cri.sock and names the pipe on one
+//! line; the bridge sends DIAL with the name for a connection id of its own
+//! (high bit set) and kiri-win, which opens only pipes whose server runs as
+//! its own user, answers DIAL with `+` or `-` and why. The bridge passes
+//! that line on, and after `+` the connection is relayed as any other, with
+//! credit (see crates/kiri/src/daemon/pipedial.rs).
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -59,6 +68,14 @@ const ACK: u8 = 5;
 const NOTE: u8 = 6;
 /// On connection 0, from kiri-win: answered with the same, at once.
 const PING: u8 = 7;
+/// The bridge asks kiri-win to open a pipe (the data is its name), and
+/// kiri-win answers on the same id: `+`, or `-` and why.
+const DIAL: u8 = 8;
+/// Connections the bridge dials have this bit in their id; kiri-win's never do.
+const DIALLED: u32 = 1 << 31;
+/// Dials waiting for kiri-win's answer, at most, and for how long.
+const MAX_DIALS: usize = 64;
+const DIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The largest frame either side accepts. Both send at most 64 KiB of
 /// data per frame; without a bound, a length of up to 4 GiB was allocated
@@ -102,6 +119,8 @@ const KIRI_START: &str = "/usr/local/bin/kiri-start";
 const LOG: &str = "/var/log/kiri.log";
 
 type Out = Arc<Mutex<dyn Write + Send>>;
+/// Dials sent and not answered yet: the daemon's connection, by id.
+type Dials = Arc<Mutex<HashMap<u32, UnixStream>>>;
 
 const USAGE: &str = "usage: kiri bridge [--socket PATH]";
 
@@ -136,7 +155,13 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let mut starter = Starter::new(socket, Box::new(start_engine), PathBuf::from(LOG));
     starter.tell = Some(teller(out.clone()));
     let starter = Arc::new(starter);
-    serve(BufReader::with_capacity(64 * 1024, io::stdin()), &out, &starter)
+    let dial = dial_socket(&starter.socket);
+    serve(BufReader::with_capacity(64 * 1024, io::stdin()), &out, &starter, dial.as_deref())
+}
+
+/// The CRI socket's bridge takes the daemon's dials too, beside it.
+fn dial_socket(socket: &Path) -> Option<PathBuf> {
+    (socket.file_name() == Some("cri.sock".as_ref())).then(|| socket.with_file_name("pipe-dial.sock"))
 }
 
 /// Tells kiri-win a line for its log (NOTE). Best effort: a kiri-win that
@@ -291,17 +316,41 @@ impl Conns {
 }
 
 /// Relays the frames on `input` until it ends (kiri-win has gone; its
-/// connections go too).
-fn serve(input: impl Read, out: &Out, starter: &Arc<Starter>) -> io::Result<()> {
+/// connections go too). With `dial`, also takes the daemon's dials there.
+fn serve(input: impl Read, out: &Out, starter: &Arc<Starter>, dial: Option<&Path>) -> io::Result<()> {
     let conns = Arc::new(Conns::default());
-    serve_with(input, out, starter, &conns)
+    serve_with_dial(input, out, starter, &conns, dial)
 }
 
-fn serve_with(mut input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>) -> io::Result<()> {
+#[cfg(test)]
+fn serve_with(input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>) -> io::Result<()> {
+    serve_with_dial(input, out, starter, conns, None)
+}
+
+fn serve_with_dial(mut input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>, dial: Option<&Path>) -> io::Result<()> {
     let _close = CloseAll(conns.clone());
     // Hello: this bridge does flow control, and (1) answers PING.
     send(out, ACK, 0, &[1])?;
-    while let Some((kind, id, data)) = read_frame(&mut input)? {
+    let dials: Dials = Arc::default();
+    if let Some(path) = dial {
+        match dial_listener(path, &starter.socket) {
+            Ok(l) => {
+                let (out, dials) = (out.clone(), dials.clone());
+                std::thread::Builder::new().name("kiri-bridge-dial".into()).spawn(move || take_dials(&l, &out, &dials))?;
+            }
+            // Without it task stdio on Windows pipes fails, and says why.
+            Err(e) => eprintln!("kiri bridge: {}: {e}", path.display()),
+        }
+    }
+    let r = frames(&mut input, out, starter, conns, &dials);
+    if let Some(path) = dial {
+        let _ = std::fs::remove_file(path);
+    }
+    r
+}
+
+fn frames(input: &mut impl Read, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>, dials: &Dials) -> io::Result<()> {
+    while let Some((kind, id, data)) = read_frame(input)? {
         match kind {
             // The connect is the writer's, on its own thread: one that waits
             // for the engine to start holds up no other connection. Input
@@ -321,6 +370,26 @@ fn serve_with(mut input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &A
                 }
             }
             PING => send(out, PING, 0, &[])?,
+            // kiri-win's answer to a dial: passed on to the daemon, and on
+            // `+` the connection is relayed from here on, with credit.
+            DIAL => {
+                let Some(mut s) = dials.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else {
+                    // The daemon gave up waiting: kiri-win's side goes too.
+                    if data.first() == Some(&b'+') {
+                        send(out, CLOSE, id, &[])?;
+                    }
+                    continue;
+                };
+                if data.first() == Some(&b'+') && s.write_all(b"+\n").is_ok() {
+                    relay_dialled(id, s, out, starter, conns)?;
+                } else {
+                    let why = String::from_utf8_lossy(data.get(1..).unwrap_or_default()).replace('\n', " ");
+                    let _ = s.write_all(format!("-{why}\n").as_bytes());
+                    if data.first() == Some(&b'+') {
+                        send(out, CLOSE, id, &[])?;
+                    }
+                }
+            }
             ACK => {
                 if let Some(n) = ack_count(&data) {
                     conns.ack(id, n);
@@ -347,6 +416,110 @@ fn serve_with(mut input: impl Read, out: &Out, starter: &Arc<Starter>, conns: &A
         }
     }
     Ok(())
+}
+
+/// Relays a connection the daemon made itself (a dial kiri-win answered):
+/// its replies to kiri-win, and kiri-win's input to it, with credit.
+fn relay_dialled(id: u32, s: UnixStream, out: &Out, starter: &Arc<Starter>, conns: &Arc<Conns>) -> io::Result<()> {
+    let Some((rx, queued, window)) = conns.open(id, true) else { return Ok(()) };
+    let ctrl = s.try_clone()?;
+    let reader = s.try_clone()?;
+    if !conns.attach(id, ctrl) {
+        let _ = s.shutdown(Shutdown::Both);
+        let _ = reader.shutdown(Shutdown::Both);
+        return Ok(());
+    }
+    let halves = Arc::new(AtomicU8::new(0));
+    let (o, st, c_rep, h_rep) = (out.clone(), starter.clone(), conns.clone(), halves.clone());
+    if let Err(e) = std::thread::Builder::new()
+        .name("kiri-bridge".into())
+        .spawn(move || replies(id, reader, &o, window.as_deref(), &st, &c_rep, &h_rep))
+    {
+        let _ = s.shutdown(Shutdown::Both);
+        conns.close(id);
+        return Err(e);
+    }
+    let (o, c_w) = (out.clone(), conns.clone());
+    if let Err(e) = std::thread::Builder::new()
+        .name("kiri-bridge-w".into())
+        .spawn(move || pump(id, Some(s), &c_w, rx, &queued, &o, true, &halves))
+    {
+        conns.close(id);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// `pipe-dial.sock`, for the daemon only: its owner (the owner of
+/// cri.sock), mode 0600, and each peer's uid checked too.
+fn dial_listener(path: &Path, socket: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let owner = std::fs::metadata(socket)?;
+    let _ = std::fs::remove_file(path);
+    let l = std::os::unix::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    std::os::unix::fs::lchown(path, Some(owner.uid()), Some(owner.gid()))?;
+    Ok(l)
+}
+
+/// Takes the daemon's dials: one name line each, sent to kiri-win.
+fn take_dials(l: &std::os::unix::net::UnixListener, out: &Out, dials: &Dials) {
+    use std::os::unix::fs::MetadataExt;
+    let mut next = 0u32;
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        // Only the daemon (root, or the user it runs as) dials.
+        let owner = l.local_addr().ok().and_then(|a| a.as_pathname().and_then(|p| std::fs::metadata(p).ok())).map(|m| m.uid());
+        let uid = { use std::os::fd::AsFd; crate::daemon::peer::of(s.as_fd()).ok().map(|p| p.uid) };
+        if uid.is_none() || !(uid == Some(0) || uid == owner) {
+            let _ = s.write_all(b"-not the daemon\n");
+            continue;
+        }
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let Some(name) = read_line(&mut s, crate::daemon::pipedial::MAX_NAME + 1) else { continue };
+        let _ = s.set_read_timeout(None);
+        if !crate::daemon::pipedial::valid_name(&name) {
+            let _ = s.write_all(b"-not a local named pipe\n");
+            continue;
+        }
+        let id = DIALLED | (next & !DIALLED);
+        next = next.wrapping_add(1);
+        {
+            let mut d = dials.lock().unwrap_or_else(|e| e.into_inner());
+            if d.len() >= MAX_DIALS {
+                let _ = s.write_all(b"-too many pipes being opened\n");
+                continue;
+            }
+            let Ok(c) = s.try_clone() else { continue };
+            d.insert(id, c);
+        }
+        if send(out, DIAL, id, name.as_bytes()).is_err() {
+            return;
+        }
+        // Unanswered (a kiri-win from before dialling ignores it): gives up.
+        let dials = dials.clone();
+        let _ = std::thread::Builder::new().name("kiri-bridge-dialwait".into()).spawn(move || {
+            std::thread::sleep(DIAL_WAIT);
+            if let Some(mut s) = dials.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                let _ = s.write_all(b"-kiri-win did not answer: update Kiri for Windows\n");
+            }
+        });
+        drop(s);
+    }
+}
+
+/// One line, without its newline, of at most `max` bytes.
+fn read_line(s: &mut UnixStream, max: usize) -> Option<String> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() <= max {
+        match s.read(&mut b) {
+            Ok(1) if b[0] == b'\n' => return String::from_utf8(line).ok(),
+            Ok(1) => line.push(b[0]),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// What one connection's writer is asked to do, in order.
@@ -413,7 +586,22 @@ fn writer(
         let _ = send(out, CLOSE, id, &why[..why.len().min(4096)]);
         return;
     }
-    let mut s = Some(s);
+    pump(id, Some(s), conns, rx, queued, out, credit, &halves);
+}
+
+/// Writes one connection's input to the daemon's side `s`, acknowledging
+/// it to kiri-win (with `credit`) as it goes; see [`writer`].
+#[allow(clippy::too_many_arguments)]
+fn pump(
+    id: u32,
+    mut s: Option<UnixStream>,
+    conns: &Conns,
+    rx: Receiver<Op>,
+    queued: &AtomicUsize,
+    out: &Out,
+    credit: bool,
+    halves: &AtomicU8,
+) {
     let acks = credit.then_some(out);
     let mut broken = false;
     let mut done = 0usize;
@@ -884,7 +1072,7 @@ mod tests {
         let (output, from_bridge) = UnixStream::pair().unwrap();
         let out: Out = Arc::new(Mutex::new(output));
         std::thread::spawn(move || {
-            let _ = serve(input, &out, &starter);
+            let _ = serve(input, &out, &starter, None);
         });
         (to_bridge, from_bridge)
     }
@@ -1713,6 +1901,68 @@ mod tests {
 
         drop(to_bridge);
         srv_thread.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only the bridge of the CRI socket (kiri-win's `\\.\pipe\kiri-cri`)
+    /// takes the daemon's dials.
+    #[test]
+    fn only_the_cri_sockets_bridge_takes_dials() {
+        let run = Path::new("/var/lib/kiri-daemon/.kiri/run");
+        assert_eq!(dial_socket(&run.join("cri.sock")), Some(run.join("pipe-dial.sock")));
+        assert_eq!(dial_socket(&run.join("docker.sock")), None);
+        assert_eq!(dial_socket(&run.join("containerd.sock")), None);
+    }
+
+    /// The daemon dials a client's pipe: kiri-win is asked (DIAL, the name,
+    /// an id with the high bit), answers `+`, and the bytes flow both ways;
+    /// a refusal reaches the daemon with its reason; a bad name never
+    /// reaches kiri-win.
+    #[test]
+    fn dialling_a_pipe() {
+        let dir = std::env::temp_dir().join(format!("kiri-bridge-dial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("cri.sock");
+        let _daemon = UnixListener::bind(&sock).unwrap();
+        let dial = dir.join("pipe-dial.sock");
+        let (mut to_bridge, input) = UnixStream::pair().unwrap();
+        let (output, mut from_bridge) = UnixStream::pair().unwrap();
+        let out: Out = Arc::new(Mutex::new(output));
+        let d = dial.clone();
+        let starter = Arc::new(Starter::new(sock, Box::new(|_| panic!("started a daemon that was up")), dir.join("log")));
+        std::thread::spawn(move || serve(input, &out, &starter, Some(&d)));
+        assert_eq!(read_frame(&mut from_bridge).unwrap(), Some((ACK, 0, vec![1])));
+        while !dial.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let answer = |s: &mut UnixStream| read_line(s, 512).unwrap_or_default();
+
+        let mut c = UnixStream::connect(&dial).unwrap();
+        c.write_all(b"\\\\.\\pipe\\ctr-1-stdout\n").unwrap();
+        let (kind, id, name) = read_frame(&mut from_bridge).unwrap().unwrap();
+        assert_eq!((kind, id & DIALLED, name.as_slice()), (DIAL, DIALLED, &br"\\.\pipe\ctr-1-stdout"[..]));
+        frame(&mut to_bridge, DIAL, id, b"+");
+        assert_eq!(answer(&mut c), "+");
+        c.write_all(b"out").unwrap();
+        assert_eq!(read_frame(&mut from_bridge).unwrap(), Some((DATA, id, b"out".to_vec())));
+        frame(&mut to_bridge, DATA, id, b"in");
+        let mut got = [0u8; 2];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"in");
+        drop(c);
+        assert_eq!(read_frame(&mut from_bridge).unwrap(), Some((EOF, id, vec![])));
+
+        let mut c = UnixStream::connect(&dial).unwrap();
+        c.write_all(b"\\\\.\\pipe\\theirs\n").unwrap();
+        let (kind, id, _) = read_frame(&mut from_bridge).unwrap().unwrap();
+        assert_eq!(kind, DIAL);
+        frame(&mut to_bridge, DIAL, id, b"-the pipe's server runs as another user");
+        assert_eq!(answer(&mut c), "-the pipe's server runs as another user");
+
+        let mut c = UnixStream::connect(&dial).unwrap();
+        c.write_all(b"/tmp/fifo\n").unwrap();
+        assert_eq!(answer(&mut c), "-not a local named pipe");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

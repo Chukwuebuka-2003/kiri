@@ -25,6 +25,8 @@
 //!            target/kiri-windows-aarch64 and Kiri-<version>-arm64.msi
 //!   docker-win-arm64  only the arm64 docker.exe, built from docker/cli's
 //!            source (Docker publishes none), checked against its pin
+//!   protos   regenerate crates/kiri-api-proto/src/gen from the vendored
+//!            containerd and CRI protos (pure Rust, no protoc)
 //!   all      guest + host
 //!
 //! `--arch x86_64` (or `intel`) makes guest, kernel, host, app, app-lite,
@@ -171,6 +173,7 @@ fn main() -> ExitCode {
         "guest" => guest(&root, arch),
         "kernel" => kernel(&root, arch),
         "disk" => disk(&root),
+        "protos" => protos(&root),
         "host" => host(&root, arch, Profile::Release),
         "linux" => linux(&root, Profile::Release),
         // The same Linux build with the fast profile, for testing a change.
@@ -204,7 +207,7 @@ fn main() -> ExitCode {
         "pack" => release(&root, &root.join(arch.app_dir(false)), arch),
         "all" => guest(&root, arch).and_then(|()| host(&root, arch, Profile::Release)),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|protos|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
             return ExitCode::FAILURE;
         }
     };
@@ -502,6 +505,13 @@ fn host(root: &Path, arch: Arch, profile: Profile) -> io::Result<()> {
     }
     println!("{} ({} KiB)", bin.display(), fs::metadata(&bin)?.len() / 1024);
     Ok(())
+}
+
+/// The containerd and CRI code in crates/kiri-api-proto/src/gen, from its
+/// protos. The generator is a workspace of its own, so ordinary builds never
+/// compile protox or prost-build; the generated files are checked in.
+fn protos(root: &Path) -> io::Result<()> {
+    run(Command::new(env!("CARGO")).args(["run", "--quiet", "--locked", "--manifest-path"]).arg(root.join("crates/kiri-api-proto/codegen/Cargo.toml")))
 }
 
 /// The Linux host build: native, in a Rust container, so C dependencies

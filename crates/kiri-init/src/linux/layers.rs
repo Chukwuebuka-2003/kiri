@@ -347,6 +347,7 @@ fn install_opts(root: &Path, digest: &str, diff_id: &str, tmp: &Path, final_dir:
     if sync {
         sync_fs(tmp)?;
     }
+    super::selinux::ensure_ro_layer_label(tmp);
     let mark = if sync { marker(root, digest)? } else { staging_marker(root, digest)? };
     let _ = fs::remove_file(&mark);
     if final_dir.exists() {
@@ -692,13 +693,27 @@ pub(super) fn untar_in(reader: impl Read, dest: &Path, detect_userns: fn() -> bo
     let mut total = 0u64;
     // Each directory's time, set once the layer is unpacked: tar-rs gives a
     // directory none, and what is unpacked into it later would move it.
+    // Cap total tar entries and whiteout mutations per layer so a tiny
+    // compressed archive cannot amplify into millions of mknod/setxattr ops.
+    const MAX_LAYER_ENTRIES: usize = 500_000;
+    const MAX_LAYER_WHITEOUTS: usize = 100_000;
+    let mut entry_count = 0usize;
+    let mut whiteout_count = 0usize;
     let mut dir_times = Vec::new();
     for entry in archive.entries()? {
+        entry_count += 1;
+        if entry_count > MAX_LAYER_ENTRIES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer exceeds {MAX_LAYER_ENTRIES} tar entries")));
+        }
         let mut entry = entry?;
         let entry_pax = raw_pax.borrow_mut().take();
         let path = entry.path()?.into_owned();
         let name = path.file_name().map(|n| n.as_bytes()).unwrap_or_default();
         if let Some(hidden) = name.strip_prefix(b".wh.") {
+            whiteout_count += 1;
+            if whiteout_count > MAX_LAYER_WHITEOUTS {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("layer exceeds {MAX_LAYER_WHITEOUTS} whiteout entries")));
+            }
             // `.wh.`, `.wh..` and `.wh...` would hide the directory itself or its parent.
             if matches!(hidden, b"" | b"." | b"..") {
                 return Err(escapes());
@@ -2145,6 +2160,44 @@ mod tests {
             assert_eq!(fs::symlink_metadata(outside.join("secret")).unwrap().nlink(), 1);
             fs::remove_dir_all(base).unwrap();
         }
+    }
+
+    #[test]
+    fn trusted_xattrs_from_a_layer_are_dropped() {
+        assert!(!xattr_from_input(b"trusted.overlay.redirect"));
+        assert!(!xattr_from_input(b"trusted.overlay.metacopy"));
+        assert!(!xattr_from_input(b"trusted.overlay.opaque"));
+        assert!(!xattr_from_input(b"trusted.anything"));
+        assert!(xattr_from_input(b"security.capability"));
+        assert!(xattr_from_input(b"user.kiri"));
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.trusted.overlay.redirect", &b"/etc"[..])]).unwrap();
+        let mut h = header(0, 0o755);
+        h.set_entry_type(tar::EntryType::Directory);
+        b.append_data(&mut h, "./d", &b""[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("trusted");
+        untar(&bytes[..], &dest).unwrap();
+        let p = sys::cstr(&dest.join("d")).unwrap();
+        // SAFETY: valid path and name; a zero-length probe.
+        let n = unsafe { libc::lgetxattr(p.as_ptr(), c"trusted.overlay.redirect".as_ptr(), std::ptr::null_mut(), 0) };
+        assert!(n < 0, "a layer set trusted.overlay.redirect");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// A macOS tar's `com.apple.*` xattr (no such namespace on Linux) is
+    /// skipped, not a failed layer.
+    #[test]
+    fn foreign_xattrs_are_skipped() {
+        let mut b = tar::Builder::new(Vec::new());
+        b.append_pax_extensions([("SCHILY.xattr.com.apple.provenance", &b"\x01\x02"[..]), ("SCHILY.xattr.user.kiri", &b"1"[..])]).unwrap();
+        let mut h = header(1, 0o644);
+        b.append_data(&mut h, "./icid", &b"x"[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let dest = scratch("xattrs");
+        untar(&bytes[..], &dest).expect("a foreign xattr must not fail the layer");
+        assert_eq!(fs::read_to_string(dest.join("icid")).unwrap(), "x");
+        let _ = fs::remove_dir_all(&dest);
     }
 
     /// A layer whose first entry makes `foo` a symlink to `/` and whose

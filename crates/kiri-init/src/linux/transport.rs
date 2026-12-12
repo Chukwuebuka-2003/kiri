@@ -6,6 +6,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use super::sys;
@@ -18,9 +19,17 @@ pub fn host_dir() -> Option<&'static PathBuf> {
     DIR.get_or_init(|| std::env::var_os("KIRI_AGENT_DIR").map(PathBuf::from)).as_ref()
 }
 
-/// True when the agent runs on a Linux host rather than as the VM's PID 1.
+static HOST_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as running on a native Linux host (used by `--keeper`
+/// pod keepers, which run on a Linux host without `KIRI_AGENT_DIR`).
+pub fn mark_host_process() {
+    HOST_OVERRIDE.store(true, Ordering::Relaxed);
+}
+
+/// True when the agent or pod keeper runs on a Linux host rather than as the VM's PID 1.
 pub fn is_host_process() -> bool {
-    host_dir().is_some()
+    host_dir().is_some() || HOST_OVERRIDE.load(Ordering::Relaxed)
 }
 
 fn unix_addr(path: &std::path::Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {

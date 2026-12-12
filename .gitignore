@@ -32,6 +32,9 @@ result-*
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+
+# The proto generator (cargo xtask protos) is a workspace of its own.
+/crates/kiri-api-proto/codegen/target/
 __pycache__/
 
 /sdk/python/dist/

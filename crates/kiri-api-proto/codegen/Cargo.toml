@@ -1,0 +1,15 @@
+# Regenerates ../src/gen from ../proto: `cargo xtask protos`. Its own
+# workspace, so normal builds of Kiri never compile protox or prost-build.
+[package]
+name = "kiri-api-protogen"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+protox = "=0.10.0"
+tonic-prost-build = "=0.14.9"
+prost-types = "=0.14.4"

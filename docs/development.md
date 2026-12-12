@@ -56,7 +56,7 @@ docker --context kiri run --rm alpine echo hello
 docker buildx create --name kiri-build --driver docker-container \
   --driver-opt default-load=true --use kiri    # for docker build
 ./target/release/kiri bench         # Kiri vs OrbStack vs Docker Desktop
-SOAK=600 tests/e2e.sh               # every check, then 600 runs watching for leaks
+E2E_USE_DOT_KIRI=1 SOAK=600 tests/e2e.sh   # every check, then 600 runs watching for leaks
 ```
 
 Docker's commands also work as `kiri` commands, always on Kiri whatever

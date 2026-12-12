@@ -95,6 +95,20 @@ getent group kiri >/dev/null || groupadd --system kiri
 exit 0
 
 %post
+# Label kiri and kiri-init as container_runtime_exec_t on SELinux hosts with
+# container-selinux so systemd launches kiri.service in container_runtime_t
+# (matching containerd, crio, runc, and podman and permitting spc_t transitions
+# for privileged pods). Guarded so installroots or hosts without container-selinux
+# never fail.
+if [ -e /sys/fs/selinux/enforce ]; then
+  if command -v semanage >/dev/null 2>&1; then
+    (semanage fcontext -a -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null \
+      || semanage fcontext -m -t container_runtime_exec_t '/usr/bin/kiri(-init)?' 2>/dev/null) || :
+    restorecon -F /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || :
+  elif command -v chcon >/dev/null 2>&1; then
+    chcon -t container_runtime_exec_t /usr/bin/kiri /usr/bin/kiri-init >/dev/null 2>&1 || :
+  fi
+fi
 # NetworkManager reads conf.d when it starts or is told to: without this,
 # kiri.conf there would wait for the next boot. Guarded so installroots and
 # containers without a live NetworkManager don't block on D-Bus.
@@ -104,12 +118,27 @@ fi
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload >/dev/null 2>&1 || :
   # Not started or enabled: it starts when someone sets Kiri up (the window's
-  # Allow access, or `kiri host-access`). An upgrade ($1 >= 2) restarts a
-  # running engine on the new binary, as the Mac and Windows apps do after
-  # an update; its containers stop, and those with a restart policy start again.
+  # Allow access, or `kiri host-access`). In node mode, check keeper protocols
+  # first: same protocol restarts daemon (pods survive); protocol bump leaves
+  # the old Kiri running and prints drain steps (design.md K11 / Piece 3p).
   if [ "$1" -ge 2 ] && systemctl is-active -q kiri.service; then
-    echo "Kiri is upgraded: restarting the engine on the new version."
-    systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+    if grep -Eq '^[[:space:]]*node[[:space:]]*=[[:space:]]*true([[:space:]]|#|$)' /etc/kiri/cri.toml 2>/dev/null; then
+      if /usr/bin/kiri keeper check >/dev/null 2>&1; then
+        echo "Kiri is upgraded (node mode, compatible keeper protocol): restarting daemon (pods stay running)."
+        rm -f /run/kiri-keeper/upgrade-pending 2>/dev/null || :
+        systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+      else
+        echo "Kiri is upgraded, but running pod keepers use a different protocol."
+        echo "Leaving the existing Kiri running so pods stay up. Drain this node, then restart keepers:"
+        echo "  kubectl drain <node> --ignore-daemonsets"
+        echo "  sudo kiri keeper restart"
+        mkdir -p /run/kiri-keeper 2>/dev/null || :
+        printf 'upgrade_pending=1\n' > /run/kiri-keeper/upgrade-pending 2>/dev/null || :
+      fi
+    else
+      echo "Kiri is upgraded: restarting the engine on the new version."
+      systemctl try-restart kiri.service || echo "  The engine didn't restart: sudo systemctl restart kiri"
+    fi
   fi
 fi
 # A `kiri` before /usr/bin on PATH runs instead of this package's.
@@ -144,6 +173,11 @@ exit 0
 
 %preun
 if [ "$1" -eq 0 ]; then
+  # Full package removal only ($1 == 0): stop pod keepers cleanly (with CNI DEL)
+  # before stopping kiri.service. Upgrades ($1 >= 1) never stop keepers.
+  if [ -x /usr/bin/kiri ]; then
+    /usr/bin/kiri keeper stop >/dev/null 2>&1 || :
+  fi
   if [ -d /run/systemd/system ]; then
     systemctl disable --now kiri.service >/dev/null 2>&1 || :
   fi
@@ -228,6 +262,9 @@ if [ "$1" -eq 0 ]; then
   fi
 fi
 if [ "$1" -eq 0 ]; then
+  if [ -e /sys/fs/selinux/enforce ] && command -v semanage >/dev/null 2>&1; then
+    semanage fcontext -d '/usr/bin/kiri(-init)?' >/dev/null 2>&1 || :
+  fi
   echo "Kiri is removed; its images, containers and volumes stay in /var/lib/kiri"
 fi
 exit 0

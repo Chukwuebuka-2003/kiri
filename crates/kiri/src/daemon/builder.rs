@@ -299,6 +299,7 @@ fn ensure_image(engine: &Engine, say: &mut dyn FnMut(&str)) -> Result<kiri_image
         return Ok(i);
     }
     say(&format!("Pulling {IMAGE} for Kiri's builder"));
+    let _gc = engine.gc.job();
     let reference = Reference::parse(PINNED).map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
     let pulled = Client::new()
         .pull(&engine.store, &reference, &Platform::host_linux(), &|_| {})
@@ -869,7 +870,7 @@ impl Drop for Busy {
 // --- In and out of the container -------------------------------------------
 
 pub(super) fn internal_exec(argv: &[String], stdin: bool, env: Vec<String>) -> ExecConfig {
-    ExecConfig { console_size: None, argv: argv.to_vec(), env, cwd: "/".into(), user: String::new(), tty: false, stdin, privileged: true, internal: true }
+    ExecConfig { console_size: None, argv: argv.to_vec(), env, cwd: "/".into(), user: String::new(), tty: false, stdin, privileged: true, internal: true, caps: None, report: false }
 }
 
 /// A tar archive, as `docker cp` takes it, from (path, contents) entries; a

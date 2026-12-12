@@ -41,6 +41,17 @@ pub fn parse_unix(s: &str) -> i64 {
     t
 }
 
+/// An RFC 3339 time (`containerd.io/gc.expire`), or None if it is not one.
+pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
+    let b = s.as_bytes();
+    let shape = b.len() >= 20 && b[4] == b'-' && b[7] == b'-' && (b[10] == b'T' || b[10] == b't' || b[10] == b' ') && b[13] == b':' && b[16] == b':';
+    if !shape || !s.is_char_boundary(19) || !s[..19].bytes().enumerate().all(|(i, c)| [4, 7, 10, 13, 16].contains(&i) || c.is_ascii_digit()) {
+        return None;
+    }
+    let t = parse_unix(s);
+    Some(if t >= 0 { UNIX_EPOCH + std::time::Duration::from_secs(t as u64) } else { UNIX_EPOCH })
+}
+
 #[cfg(unix)]
 /// A filter's time as Docker's `timetypes.GetTimestamp` reads it (prune
 /// `until`): a Go duration before `now` (`24h`, `1h30m`, `1.5h`), an RFC 3339

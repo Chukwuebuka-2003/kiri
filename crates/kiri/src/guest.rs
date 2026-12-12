@@ -240,7 +240,18 @@ impl Guest {
             memory_mib: 0,
             kernel: PathBuf::new(),
             initrd: agent_binary(),
-            cmdline: crate::daemon::mirror::port().map(|p| format!("kiri.mirror_port={p}")).unwrap_or_default(),
+            initrd_fd: pinned_agent_fd().ok(),
+            // On a node, kiri-init's only view of node mode (design D, N5).
+            cmdline: {
+                let mut parts = Vec::new();
+                if let Some(p) = crate::daemon::mirror::port() {
+                    parts.push(format!("kiri.mirror_port={p}"));
+                }
+                if crate::node::node_mode() {
+                    parts.push("--node".into());
+                }
+                parts.join(" ")
+            },
             console: console_output(opts)?,
             agent_port: kiri_proto::HOST_PORT,
             disk: if opts.data_disk { linux_agent_data()? } else { None },
@@ -558,6 +569,76 @@ fn agent_binary() -> PathBuf {
     )
 }
 
+/// Opens `path` with `O_PATH | O_CLOEXEC` and verifies via `fstat` that it is
+/// a regular file owned by our effective uid (root in production) and not
+/// writable by group or others (design.md K1, Piece 3k-4).
+#[cfg(target_os = "linux")]
+pub fn open_checked_agent_fd(path: &std::path::Path) -> io::Result<OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "agent path contains NUL"))?;
+    // SAFETY: `cpath` is a valid NUL-terminated path.
+    let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a fresh open descriptor owned by us.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: zeroed `stat` is valid for `fstat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` works on `O_PATH` descriptors on Linux 3.6+.
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let want_uid = unsafe { libc::geteuid() };
+    if st.st_uid != want_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: owned by uid {}, expected {want_uid}", path.display(), st.st_uid),
+        ));
+    }
+    if st.st_mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: mode {:o} is writable by group or others", path.display(), st.st_mode & 0o777),
+        ));
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "linux")]
+static PINNED_AGENT: std::sync::OnceLock<OwnedFd> = std::sync::OnceLock::new();
+
+/// Pins the `kiri-init` binary by `O_PATH` once at daemon start so subsequent
+/// agent restarts keep launching the daemon's own inode even after an upgrade
+/// replaces the binary on disk.
+#[cfg(target_os = "linux")]
+pub fn pin_agent_binary() -> io::Result<()> {
+    if PINNED_AGENT.get().is_some() {
+        return Ok(());
+    }
+    let fd = open_checked_agent_fd(&agent_binary())?;
+    let _ = PINNED_AGENT.set(fd);
+    Ok(())
+}
+
+/// Returns a cloned `O_PATH` descriptor to the pinned `kiri-init` binary.
+#[cfg(target_os = "linux")]
+pub fn pinned_agent_fd() -> io::Result<OwnedFd> {
+    pin_agent_binary()?;
+    PINNED_AGENT
+        .get()
+        .ok_or_else(|| io::Error::other("pinned kiri-init descriptor unavailable"))?
+        .try_clone()
+}
+
 #[cfg(target_os = "macos")]
 /// The guest's data disk, copied from the empty template on first use. On
 /// APFS the copy is a clone: instant, and it takes no space until written.
@@ -772,6 +853,41 @@ mod tests {
         // 3. When no sibling exists, `/run/current-system/sw/bin/kiri-init` wins before `/usr/bin/kiri-init`.
         std::fs::remove_file(&store_init).unwrap();
         assert_eq!(super::resolve_agent_binary(None, Some(&linked_kiri), &[&nixos_sw, &usr_bin]), nixos_sw);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_checked_agent_fd_pins_inode_across_replace_and_refuses_writable() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("kiri-opath-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bin = root.join("kiri-init");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let orig_ino = std::fs::metadata(&bin).unwrap().ino();
+
+        // Pin via O_PATH, then replace the on-disk path by atomic rename (`mv`).
+        let fd = super::open_checked_agent_fd(&bin).unwrap();
+        let next = root.join("kiri-init.new");
+        std::fs::write(&next, b"#!/bin/sh\n# upgraded\n").unwrap();
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&next, &bin).unwrap();
+        let new_ino = std::fs::metadata(&bin).unwrap().ino();
+        assert_ne!(orig_ino, new_ino);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0);
+        assert_eq!(st.st_ino, orig_ino, "pinned O_PATH fd must keep referring to the old inode");
+
+        // Group-writable binary must be refused.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(super::open_checked_agent_fd(&bin).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
 
         let _ = std::fs::remove_dir_all(&root);
     }

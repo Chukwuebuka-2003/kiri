@@ -1530,7 +1530,10 @@ static MADE_BRIDGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::
 /// Linux host, stopping: removes the bridges this agent brought up (only
 /// those: another engine's may share the network namespace) and Kiri's
 /// nftables table, so nothing of the engine is left in the host's network.
-pub fn remove_host_network() {
+/// When `preserve_ipv6_forwarding` is true (node mode, Piece 3f-2 / p9),
+/// `net.ipv6.conf.all.forwarding` is left untouched because CNI plugins and
+/// running pods rely on it across agent restarts.
+pub fn remove_host_network(preserve_ipv6_forwarding: bool) {
     if !HOST_NETNS_CLAIMED.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
@@ -1549,7 +1552,9 @@ pub fn remove_host_network() {
     if NO_MASQ4.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = firewall::sync_nat_masquerade(&[]);
     }
-    let _ = ipv6_forwarding(false);
+    if !preserve_ipv6_forwarding {
+        let _ = ipv6_forwarding(false);
+    }
     through_firewall(firewall::Why::Stop);
 }
 

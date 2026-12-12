@@ -307,6 +307,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
             return reply(w, super::buildports::golden_build(&req.body, engine, super::nativebuild::peer_cred(w)), 200);
         }
         ("POST", "/kiri/stop") => return reply(w, engine.stop_all().map(|()| Value::Null), 204),
+        ("POST", "/kiri/keeper/stop") => return reply(w, super::containerd::stop_all_node_pods(), 200),
         ("POST", "/kiri/sleep") => return reply(w, engine.sleep_now().map(|()| Value::Null), 204),
         ("GET", "/kiri/proxy") => return reply(w, Ok(super::proxy::report_for(caller)), 200),
         ("POST", "/kiri/proxy") => return reply(w, set_proxy(req), 200),
@@ -318,6 +319,8 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
         ("GET", "/kiri/registries") => return reply(w, Ok(super::daemon_json::report()), 200),
         ("POST", "/kiri/registries") => return reply(w, set_registries(req, engine), 200),
         ("GET", "/kiri/resources") => return reply(w, Ok(resources(engine)), 200),
+        // The containerd API's live objects, for leak checks.
+        ("GET", "/kiri/debug/containerd") => return reply(w, Ok(super::containerd::debug()), 200),
         // Settings → Domains: the container-domain routers' ports.
         ("GET", "/kiri/domains") => return reply(w, Ok(super::domains::report()), 200),
         ("POST", "/kiri/domains") => return reply(w, set_domain_ports(req, engine), 200),
@@ -1158,6 +1161,10 @@ fn image_remove(engine: &Engine, name: &str, force: bool) -> Result<Value, Error
     engine.prune_layers();
     let _ = engine.prune_blobs();
     engine.emit_image("delete", &i.config_digest, &i.name);
+    // The blobs go now, unless a containerd namespace or another image holds them.
+    if let Err(e) = super::gc::collect(engine, false) {
+        crate::diag::warn!("storage collection failed", error = e);
+    }
     Ok(json!([{"Untagged": i.name}, {"Deleted": i.config_digest}]))
 }
 
@@ -1219,6 +1226,8 @@ fn parse_load_platforms(req: &Request) -> Result<Vec<Platform>, Error> {
 /// accepts it, streamed into the store.
 fn image_load(req: &Request, engine: &Engine, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
     use std::io::Read;
+    // Blobs land before the images are recorded: hold the collector off them.
+    let _gc = engine.gc.job();
     let mut body = http::Body::new(req, r);
     let platforms = match parse_load_platforms(req) {
         Ok(p) => p,
@@ -1943,6 +1952,8 @@ fn pull(req: &Request, engine: &Engine, caller: &Caller, w: &mut UnixStream) -> 
 /// The pull itself, its lines going to `job`'s followers; stops early when
 /// they have all gone.
 fn run_pull(req: &Request, engine: &Engine, reference: &Reference, wanted: &Platform, auth_label: &str, job: &super::pulls::Job) {
+    // Blobs land before the image is recorded: hold the collector off them.
+    let _gc = engine.gc.job();
     let line = |v: Value| job.send(v);
     let short = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).chars().take(12).collect::<String>();
     line(json!({"status": format!("Pulling from {}", reference.repository), "id": reference.reference}));
@@ -2377,13 +2388,13 @@ pub(super) fn refresh_ssh_agent_mounts(info: &[Value]) {
 }
 
 /// A container's mounts, worked out at create time.
-struct Mounts {
+pub(super) struct Mounts {
     /// For the guest: `source\ttarget\tflags`.
-    guest: Vec<String>,
+    pub(super) guest: Vec<String>,
     /// Docker's `Mounts` for inspect.
-    info: Vec<Value>,
-    volumes: Vec<String>,
-    anon: Vec<String>,
+    pub(super) info: Vec<Value>,
+    pub(super) volumes: Vec<String>,
+    pub(super) anon: Vec<String>,
 }
 
 /// Where the Mac's filesystem appears in the VM (virtiofs). On a Linux host
@@ -2588,16 +2599,65 @@ fn fresh_bind_sources_with(guest: &[String], info: &[Value], engine_socket: impl
         .collect()
 }
 
+/// A guest mount line for a CRI image volume: three fields, the last with
+/// `image` among its flags.
+fn is_image_volume_line(line: &str) -> bool {
+    let f: Vec<&str> = line.split('\t').collect();
+    f.len() == 3 && f[2].split(',').any(|w| w == "image")
+}
+
+/// An image volume line is what the CRI service writes and nothing more:
+/// layer digests, an absolute target, and only `image`, `ro` and a relative
+/// `sub=` path as flags.
+fn check_image_volume_line(line: &str) -> Result<(), Error> {
+    let bad = || Error::BadRequest(format!("invalid image volume mount line {line:?}"));
+    if line.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return Err(bad());
+    }
+    let f: Vec<&str> = line.split('\t').collect();
+    let [layers, dst, flags] = f[..] else { return Err(bad()) };
+    let digest = |d: &str| d.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    if layers.is_empty() || !layers.split(',').all(digest) {
+        return Err(bad());
+    }
+    if !dst.starts_with('/') || dst.split('/').any(|c| c == "..") {
+        return Err(bad());
+    }
+    let mut ro = false;
+    for w in flags.split(',') {
+        match w {
+            "image" => {}
+            "ro" => ro = true,
+            _ => {
+                let Some(sub) = w.strip_prefix("sub=") else { return Err(bad()) };
+                if sub.is_empty() || sub.starts_with('/') || sub.split('/').any(|c| c == "..") {
+                    return Err(bad());
+                }
+            }
+        }
+    }
+    if !ro {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 /// Revalidates stored `spec.mounts` and `spec.mount_info` at container `start`
 /// and `docker cp` time, refusing stale pre-fix `/mnt/mac` shares, symlink
 /// escapes, tab-smuggled `Destination` fields, and disallowed volume drivers,
 /// while refreshing Mac bind symlinks and Linux/WSL socket paths.
+/// Image volume lines are kept only for a container the containerd or CRI
+/// service owns (`owned`): Docker's API never makes one.
 pub(super) fn revalidate_and_refresh_mounts(
     engine: &Engine,
     guest: &[String],
     info: &[Value],
     selinux_relabels: bool,
+    owned: bool,
 ) -> Result<Vec<String>, Error> {
+    if !owned && guest.iter().any(|l| is_image_volume_line(l)) {
+        return Err(Error::BadRequest("an image volume mount on a Docker container".into()));
+    }
     revalidate_mounts_for_selinux(engine, guest, info, super::binds::engine_socket, cfg!(target_os = "macos"), selinux_relabels)
 }
 
@@ -2620,6 +2680,22 @@ fn revalidate_mounts_for_selinux(
     mac: bool,
     selinux_relabels: bool,
 ) -> Result<Vec<String>, Error> {
+    // A CRI image volume (`<layer>,…\t<target>\timage,ro[,sub=<path>]`)
+    // names layers by digest, not a path on any host: it is checked here on
+    // its own and kept in its place, and the rest are revalidated as usual
+    // (with `info`, which has no entry for it).
+    if guest.iter().any(|l| is_image_volume_line(l)) {
+        for l in guest.iter().filter(|l| is_image_volume_line(l)) {
+            check_image_volume_line(l)?;
+        }
+        let rest: Vec<String> = guest.iter().filter(|l| !is_image_volume_line(l)).cloned().collect();
+        let mut fresh = revalidate_mounts_for_selinux(engine, &rest, info, engine_socket, mac, selinux_relabels)?.into_iter();
+        let out: Vec<String> = guest.iter().filter_map(|l| if is_image_volume_line(l) { Some(l.clone()) } else { fresh.next() }).collect();
+        if out.len() != guest.len() || fresh.next().is_some() {
+            return Err(Error::BadRequest("mount lines changed in number when revalidated".into()));
+        }
+        return Ok(out);
+    }
     let mac_root = if mac { "/mnt/mac" } else { "" };
     for m in info {
         let dst = m["Destination"].as_str().unwrap_or("");
@@ -3314,15 +3390,23 @@ fn validate_volume_subpath(subpath: &str) -> Result<(), Error> {
 /// VOLUME lines.
 #[cfg(test)]
 fn mounts(body: &Value, engine: &Engine, image: &kiri_image::Image) -> Result<Mounts, Error> {
-    mounts_for(body, engine, image, &super::caller::Caller::Host)
+    mounts_for(body, engine, Some(image), &super::caller::Caller::Host)
 }
 
 #[cfg(test)]
 fn mounts_with_selinux(body: &Value, engine: &Engine, image: &kiri_image::Image, selinux_relabels: bool) -> Result<Mounts, Error> {
-    mounts_for_selinux(body, engine, image, &super::caller::Caller::Host, selinux_relabels)
+    mounts_for_selinux(body, engine, Some(image), &super::caller::Caller::Host, selinux_relabels)
 }
 
-fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: &super::caller::Caller) -> Result<Mounts, Error> {
+/// [`mounts_for`] for a containerd task or a CRI container: no image, so
+/// no VOLUME lines are made into volumes (its spec lists every mount it
+/// wants), and from no WSL distro.
+pub(super) fn spec_mounts(body: &Value, engine: &Engine) -> Result<Mounts, Error> {
+    mounts_for(body, engine, None, &super::caller::Caller::Host)
+}
+
+/// `image` None: its VOLUME lines are not made into volumes.
+fn mounts_for(body: &Value, engine: &Engine, image: Option<&kiri_image::Image>, caller: &super::caller::Caller) -> Result<Mounts, Error> {
     let host = &body["HostConfig"];
     let security_opt = strings(&host["SecurityOpt"]).unwrap_or_default();
     let unconfined_by_mode = host["Privileged"].as_bool().unwrap_or(false)
@@ -3335,7 +3419,7 @@ fn mounts_for(body: &Value, engine: &Engine, image: &kiri_image::Image, caller: 
 fn mounts_for_selinux(
     body: &Value,
     engine: &Engine,
-    image: &kiri_image::Image,
+    image: Option<&kiri_image::Image>,
     caller: &super::caller::Caller,
     selinux_relabels: bool,
 ) -> Result<Mounts, Error> {
@@ -3396,6 +3480,35 @@ fn mounts_for_selinux(
             f.join(",")
         };
         let relabel = extra.split(',').find(|x| matches!(*x, "relabel=z" | "relabel=Z")).unwrap_or("");
+        let prop = extra
+            .split(',')
+            .find(|x| matches!(*x, "rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared"))
+            .unwrap_or("");
+        let rro = ro && extra.split(',').any(|x| x == "rro");
+        let nro = ro && !rro && extra.split(',').any(|x| x == "nro");
+        let idmap = extra.split(',').any(|x| x == "idmap");
+        let info_prop = if prop.is_empty() { "rprivate" } else { prop };
+        let bind_extra = |create: bool| -> String {
+            let mut parts = Vec::new();
+            if create {
+                parts.push("create");
+            }
+            if !relabel.is_empty() {
+                parts.push(relabel);
+            }
+            if !prop.is_empty() && prop != "rprivate" {
+                parts.push(prop);
+            }
+            if rro {
+                parts.push("rro");
+            } else if nro {
+                parts.push("nro");
+            }
+            if idmap {
+                parts.push("idmap");
+            }
+            parts.join(",")
+        };
         // The engine's own socket (Testcontainers' Ryuk, CI runners): the VM's
         // relay to this daemon on a Mac, or Kiri's socket on a Linux host.
         let engine_sock = if kind == "bind" { super::binds::engine_socket_for_distro(src, wsl_distro) } else { None };
@@ -3408,6 +3521,16 @@ fn mounts_for_selinux(
             "bind" if engine_sock.is_some() => {
                 out.guest.push(format!("{}\t{dst}\t{}", engine_sock.as_deref().unwrap_or_default(), flag("")));
                 out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                // A containerd client in here reads its snapshots' rootfs
+                // views (users and groups for its specs) at the path the
+                // daemon gives, which is the host's: so that path, read-only.
+                if super::binds::is_containerd_socket(src) {
+                    let views = super::containerd::snapshots::view_root();
+                    let v = views.to_string_lossy();
+                    if std::fs::create_dir_all(&views).is_ok() && !out.guest.iter().any(|g| g.split('\t').nth(1) == Some(&*v)) {
+                        out.guest.push(format!("{MAC_ROOT}{v}\t{v}\tro"));
+                    }
+                }
             }
             "bind" if ssh_sock.is_some() => {
                 if let Some(SshAgentBind::MacHost(Some(ref host_path))) = ssh_sock
@@ -3430,13 +3553,9 @@ fn mounts_for_selinux(
                 let here = if cfg!(target_os = "macos") { mac_source(src)? } else { Some(src.to_owned()) };
                 let Some(here) = here else {
                     // The guest makes a missing source itself, as Docker does on Linux.
-                    let base_flags = if create_missing {
-                        if relabel.is_empty() { "create".to_owned() } else { format!("create,{relabel}") }
-                    } else {
-                        relabel.to_owned()
-                    };
+                    let base_flags = bind_extra(create_missing);
                     out.guest.push(format!("{src}\t{dst}\t{}", flag(&base_flags)));
-                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                    out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
                     return Ok(());
                 };
                 if !relabel.is_empty() && selinux_relabels && here != src {
@@ -3444,8 +3563,9 @@ fn mounts_for_selinux(
                 }
                 prepare_bind_source(src, &here, create_missing)?;
                 // After a missing source was made, so its links are followed too.
-                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(relabel)));
-                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": "rprivate"}));
+                let base_flags = bind_extra(false);
+                out.guest.push(format!("{}\t{dst}\t{}", guest_bind_source(src)?, flag(&base_flags)));
+                out.info.push(json!({"Type": "bind", "Source": src, "Destination": dst, "Mode": mode, "RW": !ro, "Propagation": info_prop}));
             }
             "volume" => {
                 let (name, anonymous) = if src.is_empty() { (super::engine::random_hex(32), true) } else { (src.to_owned(), false) };
@@ -3554,6 +3674,37 @@ fn mounts_for_selinux(
             ""
         };
         let extra = match kind {
+            "bind" => {
+                let mut parts: Vec<&str> = Vec::new();
+                match m["BindOptions"]["Propagation"].as_str().unwrap_or("") {
+                    "" => {}
+                    p @ ("rprivate" | "private" | "rslave" | "slave" | "rshared" | "shared") => parts.push(p),
+                    other => {
+                        return Err(Error::BadRequest(format!(
+                            "invalid mount config for type \"bind\": invalid propagation mode {other:?}"
+                        )));
+                    }
+                }
+                if ro && m["BindOptions"]["ReadOnlyForceRecursive"].as_bool() == Some(true) {
+                    parts.push("rro");
+                } else if ro && m["BindOptions"]["ReadOnlyNonRecursive"].as_bool() == Some(true) {
+                    parts.push("nro");
+                }
+                if m["BindOptions"]["IdMap"].as_bool() == Some(true) {
+                    parts.push("idmap");
+                }
+                match m["BindOptions"]["SELinuxRelabel"].as_str().unwrap_or("") {
+                    "" => {}
+                    "z" => parts.push("relabel=z"),
+                    "Z" => parts.push("relabel=Z"),
+                    other => {
+                        return Err(Error::BadRequest(format!(
+                            "invalid mount config for type \"bind\": invalid SELinux relabel mode {other:?}"
+                        )));
+                    }
+                }
+                parts.join(",")
+            }
             "volume" if m["VolumeOptions"]["NoCopy"].as_bool() == Some(true) => "nocopy".to_owned(),
             "tmpfs" => {
                 let mut o = Vec::new();
@@ -3629,7 +3780,7 @@ fn mounts_for_selinux(
     // are in its config. Each becomes an anonymous volume, unless something
     // else is already mounted there.
     let mut anonymous: Vec<String> = body["Volumes"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
-    if let Ok(bytes) = engine.store.read_config(&image.config_digest) {
+    if let Some(Ok(bytes)) = image.map(|i| engine.store.read_config(&i.config_digest)) {
         if let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) {
             if let Some(m) = cfg["config"]["Volumes"].as_object() {
                 anonymous.extend(m.keys().cloned());
@@ -3979,6 +4130,11 @@ pub(super) fn effective_caps(caps: u64) -> u64 {
         return caps;
     }
     DEFAULT_CAPS.iter().filter_map(|d| CAPS.iter().position(|c| c == d)).fold(0, |m, i| m | 1u64 << i)
+}
+
+/// Docker's default capability set as a mask (`caps` 0 means it).
+pub(super) fn default_caps_mask() -> u64 {
+    effective_caps(0)
 }
 
 /// The capabilities a profile's `includes`/`excludes` see: all of them for a
@@ -4511,7 +4667,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
             "can't create 'AutoRemove' container with restart policy".into(),
         ));
     }
-    let mounts = mounts_for(&body, engine, &image, caller)?;
+    let mounts = mounts_for(&body, engine, Some(&image), caller)?;
     let exposed = exposed_ports(&body, &image_cfg);
     let ports = port_bindings(&body, &exposed)?;
     if !ports.is_empty() && network_mode == "none" {
@@ -4535,6 +4691,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     let spec = Spec {
         image: image_name.to_owned(),
         image_id: image.config_digest.clone(),
+        volume_layers: Vec::new(),
         entrypoint,
         cmd,
         env,
@@ -4547,6 +4704,7 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         cap_add: strings(&host["CapAdd"]).unwrap_or_default(),
         cap_drop: strings(&host["CapDrop"]).unwrap_or_default(),
         security_opt,
+        seccomp_flags_as_listed: false,
         readonly_rootfs: host["ReadonlyRootfs"].as_bool().unwrap_or(false),
         hostname,
         stop_signal: body["StopSignal"].as_str().filter(|s| !s.is_empty()).map(signal).or_else(|| {
@@ -4588,6 +4746,11 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
         volumes: mounts.volumes,
         anon_volumes: mounts.anon,
         restart,
+        owner: None,
+        pod: None,
+        pause: false,
+        pod_id: None,
+        netns_path: None,
     };
     let id = engine.create(req.query("name").map(str::to_owned), spec, &image)?;
     drop(_blob_pins);
@@ -5502,6 +5665,8 @@ fn exec_create(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error
         stdin: body["AttachStdin"].as_bool().unwrap_or(false),
         privileged: body["Privileged"].as_bool().unwrap_or(false),
         internal: false,
+        caps: None,
+        report: false,
     };
     // An exec with no working directory or user inherits the container's.
     let config = engine.with(key, |c| ExecConfig {
@@ -6202,6 +6367,36 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
+    /// A CRI image volume line passes the start-time revalidation in its
+    /// place among the others, only for an owned container, and only as
+    /// the CRI service writes it.
+    #[test]
+    fn a_cri_image_volume_line_is_kept_through_revalidation_and_checked() {
+        let root = std::env::temp_dir().join(format!("kiri-image-volume-line-{}", super::super::engine::random_hex(8)));
+        let engine = super::super::engine::boot_without_vm(&root);
+        let (a, b) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)));
+        let image = format!("{a},{b}\t/data\timage,ro,sub=etc/app");
+        let tmpfs = "tmpfs\t/run/x\ttmpfs,mode=755".to_owned();
+        let guest = vec![tmpfs.clone(), image.clone(), tmpfs.clone()];
+        assert_eq!(revalidate_mounts_for(&engine, &guest, &[], |_| None, false).unwrap(), guest);
+        assert_eq!(revalidate_and_refresh_mounts(&engine, &guest, &[], false, true).unwrap(), guest);
+        assert!(revalidate_and_refresh_mounts(&engine, &guest, &[], false, false).is_err(), "a Docker container has no image volume");
+        for bad in [
+            format!("/etc\t/data\timage,ro"),
+            format!("{a}\t/data\timage"),
+            format!("{a}\tdata\timage,ro"),
+            format!("{a}\t/data/../etc\timage,ro"),
+            format!("{a}\t/data\timage,ro,sub=../x"),
+            format!("{a}\t/data\timage,ro,sub=/x"),
+            format!("{a}\t/data\timage,ro,rw"),
+            format!("sha256:{}\t/data\timage,ro", "A".repeat(64)),
+            format!("{a},\t/data\timage,ro"),
+        ] {
+            assert!(revalidate_mounts_for(&engine, &[bad.clone()], &[], |_| None, false).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -7228,7 +7423,7 @@ mod tests {
         // `/mnt/wsl/kiri/roots/<distro>/...` for the guest while keeping `Options.device`
         // unchanged in `volume inspect`.
         let wsl_caller = Caller::Wsl("Ubuntu".into());
-        let mw = mounts_for(&body, &engine, &image, &wsl_caller).unwrap();
+        let mw = mounts_for(&body, &engine, Some(&image), &wsl_caller).unwrap();
         assert_eq!(mw.guest, [format!("{src}\t/run/host-services/ssh-auth.sock\t"), format!("{src}\t/agent.sock\tro")]);
         assert_eq!(mw.info[0]["Source"], "/run/host-services/ssh-auth.sock");
         assert_eq!(mw.info[1]["Source"], "/run/host-services/ssh-auth.sock");
@@ -7247,7 +7442,7 @@ mod tests {
         let vj = volume_create(&vreq, &engine, &wsl_caller).unwrap();
         assert_eq!(vj["Options"]["device"], "/tmp/shared");
         let vbody = json!({"HostConfig": {"Binds": ["wsl-shared:/shared"]}});
-        let mv = mounts_for(&vbody, &engine, &image, &Caller::Host).unwrap();
+        let mv = mounts_for(&vbody, &engine, Some(&image), &Caller::Host).unwrap();
         assert_eq!(
             mv.guest,
             ["/var/lib/kiri/volumes/wsl-shared/_data\t/shared\tcreate,copyup\tnone\t/mnt/wsl/kiri/roots/Ubuntu/tmp/shared\t1000\t"]
@@ -7372,7 +7567,7 @@ mod tests {
                 }
             });
             // Container caller must never mutate the daemon's preferred SSH agent socket.
-            let m_container = super::mounts_for(&body, &engine, &image, &super::super::caller::Caller::Container).unwrap();
+            let m_container = super::mounts_for(&body, &engine, Some(&image), &super::super::caller::Caller::Container).unwrap();
             assert!(super::super::ports::current_preferred_ssh_auth_sock().is_none(), "Caller::Container must not set preferred SSH socket");
             assert_eq!(
                 m_container.guest,
@@ -7389,7 +7584,7 @@ mod tests {
             assert_eq!(m_container.info[3]["Source"], "/Users/alice/.1password/agent.sock");
 
             // Host caller records the live GPG socket as preferred while keeping inspect intact.
-            let m_host = super::mounts_for(&body, &engine, &image, &super::super::caller::Caller::Host).unwrap();
+            let m_host = super::mounts_for(&body, &engine, Some(&image), &super::super::caller::Caller::Host).unwrap();
             assert_eq!(m_host.guest, m_container.guest);
             assert_eq!(
                 super::super::ports::current_preferred_ssh_auth_sock(),

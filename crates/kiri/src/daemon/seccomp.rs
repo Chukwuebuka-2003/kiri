@@ -89,6 +89,9 @@ use serde_json::Value;
 use super::seccomp_names as names;
 
 mod call;
+// CRI Localhost profiles: read on a Linux host only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod localhost;
 mod tree;
 
 /// Kiri's own VM kernel (macOS), for `minKernel` where the daemon does not
@@ -240,6 +243,19 @@ pub fn choice(security_opt: &[String]) -> Result<Choice<'_>, String> {
         _ if v.starts_with('{') => Ok(Choice::Profile(v)),
         _ => Err(format!("invalid seccomp profile {v:?}: expected \"builtin\", \"unconfined\" or the profile's JSON (the docker CLI reads a profile file and sends its contents)")),
     }
+}
+
+/// Whether an OCI `linux.seccomp` allows every call: an object whose
+/// `defaultAction` is `SCMP_ACT_ALLOW` and whose `syscalls` is absent, null
+/// or an empty list. Anything else in `syscalls` (`{}`, `"x"`) is a profile,
+/// which the compiler then refuses: never unconfined by a misread.
+pub fn allow_all(s: &Value) -> bool {
+    s.is_object() && s["defaultAction"] == "SCMP_ACT_ALLOW" && s["syscalls"].as_array().map_or(s["syscalls"].is_null(), Vec::is_empty)
+}
+
+/// Whether a profile's `flags` list `SECCOMP_FILTER_FLAG_SPEC_ALLOW`.
+pub fn lists_spec_allow(json: &str) -> bool {
+    serde_json::from_str::<Value>(json).is_ok_and(|v| v["flags"].as_array().is_some_and(|f| f.iter().any(|f| f == "SECCOMP_FILTER_FLAG_SPEC_ALLOW")))
 }
 
 #[derive(Deserialize)]
@@ -460,7 +476,12 @@ fn compile_with(arch: Arch, json: &str, caps: u64, kernel: &dyn Fn() -> Result<(
         ret: u32,
         rank: usize,
     }
+    // Cap expanded (syscall x condition-group) entries before cloning to
+    // prevent CPU/memory amplification from a small JSON profile with many
+    // syscall names multiplied by many same-index argument conditions.
+    const MAX_RAW_GROUPS: usize = 8192;
     let mut raws: Vec<Raw> = Vec::new();
+    let mut total_groups: usize = 0;
     for rule in &profile.syscalls {
         let ret = action(rule.action.as_deref().ok_or("invalid seccomp profile: a syscall rule has no action")?, rule.errno_ret)?;
         // runc: a rule with the default's own action is redundant and is
@@ -497,10 +518,17 @@ fn compile_with(arch: Arch, json: &str, caps: u64, kernel: &dyn Fn() -> Result<(
             per_index[c.index as usize] += 1;
         }
         let groups: Vec<Vec<Cond>> = if per_index.iter().any(|&n| n > 1) { conds.iter().map(|c| vec![*c]).collect() } else { vec![conds] };
+        if groups.len() > MAX_RAW_GROUPS {
+            return Err(too_large(None));
+        }
         let mut seen = HashSet::new();
         for (nr, name) in names {
             if !seen.insert(nr) {
                 continue;
+            }
+            total_groups = total_groups.saturating_add(groups.len());
+            if total_groups > MAX_RAW_GROUPS {
+                return Err(too_large(None));
             }
             let rank = HOT.iter().position(|h| h == name).unwrap_or(HOT.len());
             raws.push(Raw { nr, groups: groups.clone(), ret, rank });

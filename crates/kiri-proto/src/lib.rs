@@ -44,8 +44,14 @@ pub const HOST_PORT: u32 = 1024;
 /// which keeps a misbehaving peer from making us allocate without bound.
 pub const MAX_FRAME: usize = 1 << 20;
 
-/// Bytes before the payload: length plus kind.
+/// Bytes before the payload on VM / node-agent frames: length (4) + kind (2).
 pub const HEADER: usize = 6;
+
+/// Bytes before the payload on per-pod keeper frames (design.md K14, Piece
+/// 3i-1): length (4) + kind (2) + call_id (8). Call id `0` marks unsolicited
+/// events (`Output`, `Exited`, `InputConsumed`); non-zero ids match replies to
+/// requests even when answered out of order.
+pub const KEEPER_HEADER: usize = 14;
 
 /// Largest frame body a sender may emit so the whole frame stays within
 /// `MAX_FRAME`. A reply built from guest- or container-controlled content (a
@@ -85,16 +91,243 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// older agent would take a `layers=` line for a plain bind of the path it
 /// names and mount that path of its own root into the step. 13 added
 /// `run_flags::HOLD_EXEC` and `StartExec`. 14 removed `media_type` from
-/// `layer-unpack`: 14 removed `media_type` from `LayerBegin` (both host and
-/// guest sniff format from the blob's first bytes) and added verified `diff_id`
-/// to `LayerStatus` and `LayerStored` so the host verifies unpacked guest
-/// layers. 15 added `store_id` to `Hello`, `LayerInventoryQuery` /
-/// `LayerInventory`, and `copy_op::PACK_LAYER`: an older agent's `Hello`
-/// lacks `store_id`.
-pub const PROTOCOL: u16 = 15;
+/// `LayerBegin` (both host and guest sniff format from the blob's first bytes)
+/// and added verified `diff_id` to `LayerStatus` and `LayerStored` so the host
+/// verifies unpacked guest layers. 15 added `store_id` to `Hello`,
+/// `LayerInventoryQuery` / `LayerInventory`, and `copy_op::PACK_LAYER`: an
+/// older agent's `Hello` lacks `store_id`. 16 added what the containerd API
+/// and the CRI rely on: `run_flags::HOLD` with `Go`, `run_flags::REPORT`,
+/// `run_flags::PAUSE`, `copy_op::PEER_OPEN`, and the `ipcns`/`utsns`/`pidns`
+/// joins a CRI pod's containers need: an older agent would run a held
+/// container's program at once and run a pod's containers in namespaces of
+/// their own. 17 added `run_flags::PROFILE_NO_SPEC_ALLOW`: an older agent
+/// would install a CRI Localhost profile with `SECCOMP_FILTER_FLAG_SPEC_ALLOW`
+/// it does not list, leaving the speculative store bypass unmitigated.
+pub const PROTOCOL: u16 = 17;
 
+/// Wire/record version for per-pod keepers (`/run/kiri-keeper/<pod-id>/keeper`).
+pub const KEEPER_PROTOCOL: u16 = 1;
+
+/// Directory holding per-pod keeper state on Linux hosts (outside systemd's
+/// `RuntimeDirectory=kiri`, so restarts leave it alone).
+pub const KEEPER_ROOT: &str = "/run/kiri-keeper";
+
+/// Node state lock file under [`KEEPER_ROOT`] held by the active node-mode
+/// daemon (or the daemon-down CLI stop path) to authorize `Attach` (R4).
+pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
+
+/// Whether `id` is a valid 64-character hex pod identifier.
+pub fn is_valid_pod_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Identity and layout written atomically to `/run/kiri-keeper/<pod-id>/keeper`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeeperRecord {
+    pub pod_id: alloc::string::String,
+    pub pid: u32,
+    pub starttime: u64,
+    pub cgroup_parent: alloc::string::String,
+    pub protocol: u16,
+    pub exe_dev: u64,
+    pub exe_ino: u64,
+    pub daemon_dev: u64,
+    pub daemon_ino: u64,
+}
+
+impl KeeperRecord {
+    /// Encodes the record as deterministic `key=value` lines.
+    pub fn encode(&self) -> alloc::string::String {
+        alloc::format!(
+            "pod_id={}\npid={}\nstarttime={}\ncgroup_parent={}\nprotocol={}\nexe_dev={}\nexe_ino={}\ndaemon_dev={}\ndaemon_ino={}\n",
+            self.pod_id,
+            self.pid,
+            self.starttime,
+            self.cgroup_parent,
+            self.protocol,
+            self.exe_dev,
+            self.exe_ino,
+            self.daemon_dev,
+            self.daemon_ino,
+        )
+    }
+
+    /// Parses a `KeeperRecord`, rejecting empty/truncated records, invalid
+    /// pod IDs, `pid == 0`, control characters, or missing/duplicate fields.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut pod_id = None;
+        let mut pid = None;
+        let mut starttime = None;
+        let mut cgroup_parent = None;
+        let mut protocol = None;
+        let mut exe_dev = None;
+        let mut exe_ino = None;
+        let mut daemon_dev = None;
+        let mut daemon_ino = None;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line.split_once('=')?;
+            if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return None;
+            }
+            match k {
+                "pod_id" if pod_id.is_none() => pod_id = Some(alloc::string::String::from(v)),
+                "pid" if pid.is_none() => pid = Some(v.parse::<u32>().ok()?),
+                "starttime" if starttime.is_none() => starttime = Some(v.parse::<u64>().ok()?),
+                "cgroup_parent" if cgroup_parent.is_none() => cgroup_parent = Some(alloc::string::String::from(v)),
+                "protocol" if protocol.is_none() => protocol = Some(v.parse::<u16>().ok()?),
+                "exe_dev" if exe_dev.is_none() => exe_dev = Some(v.parse::<u64>().ok()?),
+                "exe_ino" if exe_ino.is_none() => exe_ino = Some(v.parse::<u64>().ok()?),
+                "daemon_dev" if daemon_dev.is_none() => daemon_dev = Some(v.parse::<u64>().ok()?),
+                "daemon_ino" if daemon_ino.is_none() => daemon_ino = Some(v.parse::<u64>().ok()?),
+                _ => return None,
+            }
+        }
+        let pod_id = pod_id?;
+        let pid = pid?;
+        if !is_valid_pod_id(&pod_id) || pid == 0 {
+            return None;
+        }
+        Some(KeeperRecord {
+            pod_id,
+            pid,
+            starttime: starttime?,
+            cgroup_parent: cgroup_parent?,
+            protocol: protocol?,
+            exe_dev: exe_dev?,
+            exe_ino: exe_ino?,
+            daemon_dev: daemon_dev?,
+            daemon_ino: daemon_ino?,
+        })
+    }
+}
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
+
+/// The host's check of a pod keeper's protocol: exact match in v1 (design.md K11).
+pub fn check_keeper_protocol(keeper: u16) -> Result<(), KeeperProtocolMismatch> {
+    if keeper == KEEPER_PROTOCOL {
+        Ok(())
+    } else {
+        Err(KeeperProtocolMismatch { keeper })
+    }
+}
+
+/// A keeper of another protocol version (see [`check_keeper_protocol`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeeperProtocolMismatch {
+    pub keeper: u16,
+}
+
+impl core::fmt::Display for KeeperProtocolMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "this node's keepers speak protocol {} and this Kiri needs {KEEPER_PROTOCOL}: drain the node (`kubectl drain <node> --ignore-daemonsets`), then run `kiri keeper restart`",
+            self.keeper
+        )
+    }
+}
+
+/// One process or kept-exit entry reported inside a frozen `Msg::Inventory`
+/// `StrList` frame (design.md K5, Pieces 3c-1 & 3m).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeeperInventoryEntry {
+    pub id: alloc::string::String,
+    /// `"holder"` or `"container"`.
+    pub kind: alloc::string::String,
+    pub pid: u32,
+    pub starttime: u64,
+    pub cgroup: alloc::string::String,
+    pub netns_inode: u64,
+    /// `"running"`, `"held"`, `"frozen"`, or `"exited"`.
+    pub state: alloc::string::String,
+    pub exit_code: i32,
+    pub oom_killed: bool,
+    pub exited_at_ns: i64,
+    pub layers: alloc::vec::Vec<alloc::string::String>,
+    pub log_bytes_written: u64,
+    pub log_bytes_dropped: u64,
+    pub backpressure_ms: u64,
+    pub detached_ms: u64,
+}
+
+impl KeeperInventoryEntry {
+    /// Encodes this entry as one tab-separated line for `Msg::Inventory(StrList)`.
+    pub fn encode_line(&self) -> alloc::string::String {
+        let layers = self.layers.join(",");
+        alloc::format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            self.id,
+            self.kind,
+            self.pid,
+            self.starttime,
+            self.cgroup,
+            self.netns_inode,
+            self.state,
+            self.exit_code,
+            u8::from(self.oom_killed),
+            self.exited_at_ns,
+            layers,
+            self.log_bytes_written,
+            self.log_bytes_dropped,
+            self.backpressure_ms,
+            self.detached_ms,
+        )
+    }
+
+    /// Parses one line from `Msg::Inventory(StrList)` (supporting both the full
+    /// 15-field format and the minimal 4-field `id\tpid\tstarttime\tcgroup` format).
+    pub fn parse_line(line: &str) -> Option<Self> {
+        let parts: alloc::vec::Vec<&str> = line.split('\t').collect();
+        if parts.len() == 4 {
+            return Some(Self {
+                id: alloc::string::String::from(parts[0]),
+                kind: alloc::string::String::from("container"),
+                pid: parts[1].parse().ok()?,
+                starttime: parts[2].parse().ok()?,
+                cgroup: alloc::string::String::from(parts[3]),
+                netns_inode: 0,
+                state: alloc::string::String::from("running"),
+                exit_code: 0,
+                oom_killed: false,
+                exited_at_ns: 0,
+                layers: alloc::vec::Vec::new(),
+                log_bytes_written: 0,
+                log_bytes_dropped: 0,
+                backpressure_ms: 0,
+                detached_ms: 0,
+            });
+        }
+        if parts.len() < 15 {
+            return None;
+        }
+        let layers = if parts[10].is_empty() {
+            alloc::vec::Vec::new()
+        } else {
+            parts[10].split(',').map(alloc::string::String::from).collect()
+        };
+        Some(Self {
+            id: alloc::string::String::from(parts[0]),
+            kind: alloc::string::String::from(parts[1]),
+            pid: parts[2].parse().ok()?,
+            starttime: parts[3].parse().ok()?,
+            cgroup: alloc::string::String::from(parts[4]),
+            netns_inode: parts[5].parse().ok()?,
+            state: alloc::string::String::from(parts[6]),
+            exit_code: parts[7].parse().ok()?,
+            oom_killed: parts[8] == "1",
+            exited_at_ns: parts[9].parse().ok()?,
+            layers,
+            log_bytes_written: parts[11].parse().ok()?,
+            log_bytes_dropped: parts[12].parse().ok()?,
+            backpressure_ms: parts[13].parse().ok()?,
+            detached_ms: parts[14].parse().ok()?,
+        })
+    }
+}
 
 /// The host's check of the agent's `Hello`: the same version or nothing.
 /// Every older version misreads something a newer host sends (see
@@ -450,6 +683,40 @@ pub enum Msg<'a> {
     /// Guest → host: one `<hex>\t<diff_id>\t<unpacked_bytes>` line per `.done`
     /// layer in `<paths.layers>` (omitting `.staging` leftovers).
     LayerInventory(StrList<'a>),
+    /// Host → guest: let a container started with `run_flags::HOLD` exec
+    /// its program. No reply; an unknown or already running id is ignored.
+    Go { id: &'a str },
+    /// Host → node agent: double-fork and exec a per-pod keeper
+    /// (`kiri-init --keeper <pod_id>`). Answered by `KeeperStarted` or `Error`.
+    SpawnKeeper { pod_id: &'a str, cgroup_parent: &'a str },
+    /// Node agent → host: the keeper for `pod_id` is listening on `ctl.sock`.
+    KeeperStarted { pod_id: &'a str, pid: u32, starttime: u64 },
+    /// Daemon → keeper: claim the controller slot (requires holding `daemon.lock`).
+    /// Answered by `KeeperHello` on success or `Error` if refused (leaving the
+    /// peer as a reader).
+    Attach,
+    /// Keeper ↔ client: keeper greeting/identity (and reader hello).
+    KeeperHello { protocol: u16, pod_id: &'a str, pid: u32, starttime: u64 },
+    /// Client → keeper: request the pod's live container/holder inventory.
+    InventoryQuery,
+    /// Keeper → client: one tab-separated record per tracked process in the pod.
+    Inventory(StrList<'a>),
+    /// Daemon → keeper: create and pin a pod network namespace at
+    /// `/run/netns/kiri-<pod_id>` (Piece 4c). Answered by `NetnsPinned` or `Error`.
+    NetnsPin { pod_id: &'a str },
+    /// Keeper → daemon: pinned netns path and its `nsfs` inode.
+    NetnsPinned { path: &'a str, inode: u64 },
+    /// Daemon → keeper: unmount and unlink `/run/netns/kiri-<pod_id>` (Piece 4c).
+    /// Answered by `Ack` or `Error`.
+    NetnsUnpin { pod_id: &'a str },
+    /// Daemon → keeper: reopen a running container's CRI log file beneath its
+    /// recorded log root after kubelet log rotation (Piece 3l-1). Answered by
+    /// `Ack` or `Error`.
+    ReopenLog { id: &'a str },
+    /// Daemon → keeper: flush exits kept while detached and resume live exit
+    /// reporting after `Attach` + `Inventory` adoption checks complete (Piece 3c-1).
+    /// Answered by `Ack`.
+    Resume,
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -476,6 +743,7 @@ pub const USB_PORT: u32 = 1040;
 /// `<step token, 32 hex digits>\n`, then the agent protocol both ways.
 pub const BUILD_SSH_PORT: u32 = 1041;
 
+pub mod crilog;
 pub mod layertar;
 
 pub mod copy_op {
@@ -552,6 +820,20 @@ pub mod copy_op {
     /// answers `CopyDone`, streams deterministic OCI tar chunks + `0u32`, then
     /// `CopyDone` (or `Error`).
     pub const PACK_LAYER: u8 = 15;
+    /// containerd task IO for a client inside a container: open `path` in
+    /// the root of container `id` as its process `layers[0]` (a pid) sees
+    /// it, with `peer_open` flags; `CopyDone` (or `Error`), then the bytes
+    /// both ways until either side closes.
+    pub const PEER_OPEN: u8 = 16;
+}
+
+pub mod peer_open {
+    /// A FIFO the client writes (stdin): its bytes come to the host.
+    pub const READ: u32 = 1;
+    /// A FIFO the client reads (stdout, stderr): the host's bytes go there.
+    pub const WRITE: u32 = 2;
+    /// A log file (`file://`), created if missing, appended to.
+    pub const LOG: u32 = 4;
 }
 
 pub mod copy_flags {
@@ -780,6 +1062,48 @@ pub mod run_flags {
     /// Hold the container's process right before exec until [`super::Msg::StartExec`]
     /// releases it, so `spec.extra_networks` are attached before PID 1 runs.
     pub const HOLD_EXEC: u32 = 1 << 19;
+    /// containerd's create-then-start: do everything up to exec, reply
+    /// `Started` with the pid, and exec only on `Go`. A `Kill` or the
+    /// connection's end before that ends the waiting child.
+    pub const HOLD: u32 = 1 << 20;
+    /// A failure to start the program (it is missing, the user or working
+    /// directory is wrong, ...) is the reply, `Error` with the reason,
+    /// instead of output and an exit with 127. With `HOLD`, `Started` comes
+    /// once the child is ready to exec. The containerd API sets it.
+    pub const REPORT: u32 = 1 << 21;
+    /// A CRI pod's namespace holder: no program runs. The child sets up
+    /// its namespaces, network, user, capabilities and seccomp as for any
+    /// container, then sleeps as the agent's own small `pause` (reaping
+    /// what is re-parented to it) until it is signalled. `argv` is only a
+    /// name; an empty layer list gives it an empty root.
+    pub const PAUSE: u32 = 1 << 22;
+    /// Install the container's own seccomp program without
+    /// `SECCOMP_FILTER_FLAG_SPEC_ALLOW`, as runc installs a profile whose
+    /// `flags` do not list it: a CRI Localhost profile. The default filter,
+    /// the host boundary and a Docker profile keep the flag. On a `Run` and
+    /// on each `Exec` of that container.
+    pub const PROFILE_NO_SPEC_ALLOW: u32 = 1 << 23;
+
+    /// Bitmask of every `run_flags` bit known to this protocol version (Piece 3v-1).
+    /// A keeper refuses any `Run` carrying unknown bits rather than silently dropping them.
+    pub const ALL_KNOWN: u32 = REMOVE
+        | NET_NONE
+        | TTY
+        | STDIN
+        | DNS_GATEWAY
+        | NET_HOST
+        | PRIVILEGED
+        | NO_SECCOMP
+        | NO_NEW_PRIVS
+        | READONLY_ROOTFS
+        | INIT
+        | PID_HOST
+        | STEP
+        | HOLD_EXEC
+        | HOLD
+        | REPORT
+        | PAUSE
+        | PROFILE_NO_SPEC_ALLOW;
 }
 
 /// A container's network, as `Run` carries it.
@@ -832,6 +1156,12 @@ pub mod net_opts {
     /// only the name the guest keeps it by: neither it nor the bridge gets
     /// one, and DNS has no A record for it.
     pub const NO_IPV4: &str = "noipv4";
+    /// `ipcns=<container id>`, `utsns=<container id>`: join that running
+    /// container's IPC or UTS namespace instead of getting one (the
+    /// containers of a CRI pod join its holder's, and its PID namespace
+    /// with [`PIDNS`]). Joining the UTS namespace keeps its hostname.
+    pub const IPCNS: &str = "ipcns";
+    pub const UTSNS: &str = "utsns";
     /// `nogw4=1`: the bridge has no IPv4 address (`gateway_mode_ipv4=isolated`
     /// on an internal network), so the host isn't on the network. The
     /// container keeps its own address; it has no default route anyway, and
@@ -850,6 +1180,39 @@ pub mod net_opts {
     /// bridges (`kiri3`); a container's embedded DNS searches its networks
     /// in this name's order, as Docker does, not in the order it joined.
     pub const NETWORK: &str = "network";
+    /// `pod_id=<64-hex>`: CRI pod sandbox ID for keeper-scoped `Run` requests
+    /// (Piece 3o-1). A pod keeper refuses any `Run` whose `pod_id` is absent
+    /// or does not match its own pod ID.
+    pub const POD_ID: &str = "pod_id";
+    /// `netns_path=/run/netns/kiri-<pod_id>`: join a pinned pod network
+    /// namespace directly via `O_NOFOLLOW` + `fstatfs(NSFS_MAGIC)` (Piece 4c).
+    pub const NETNS_PATH: &str = "netns_path";
+
+    /// Whether `key` is a known `net_opts` key in this protocol version (Piece 3v-1).
+    pub fn is_known_key(key: &str) -> bool {
+        matches!(
+            key,
+            NETNS
+                | PIDNS
+                | MAC
+                | NAMESERVER
+                | SEARCH
+                | OPTION
+                | DOMAINNAME
+                | IP6
+                | GW6
+                | INTERNAL
+                | NO_IPV4
+                | IPCNS
+                | UTSNS
+                | NO_GATEWAY4
+                | NO_ICC
+                | DNS_BRIDGE
+                | NETWORK
+                | POD_ID
+                | NETNS_PATH
+        )
+    }
 
     /// The values given for `key`, in order.
     pub fn values<'a>(opts: super::StrList<'a>, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
@@ -1184,6 +1547,18 @@ pub mod kind {
     pub const START_EXEC: u16 = 89;
     pub const LAYER_INVENTORY_QUERY: u16 = 90;
     pub const LAYER_INVENTORY: u16 = 91;
+    pub const GO: u16 = 92;
+    pub const SPAWN_KEEPER: u16 = 93;
+    pub const KEEPER_STARTED: u16 = 94;
+    pub const ATTACH: u16 = 95;
+    pub const KEEPER_HELLO: u16 = 96;
+    pub const INVENTORY_QUERY: u16 = 97;
+    pub const INVENTORY: u16 = 98;
+    pub const NETNS_PIN: u16 = 99;
+    pub const NETNS_PINNED: u16 = 100;
+    pub const NETNS_UNPIN: u16 = 101;
+    pub const REOPEN_LOG: u16 = 102;
+    pub const RESUME: u16 = 103;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1209,6 +1584,79 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     put_u32(out, b.len() as u32);
     out.extend_from_slice(b);
+}
+
+/// Encodes an `Inventory` frame straight from the sender's slices.
+pub fn encode_inventory<S: AsRef<str>>(out: &mut Vec<u8>, entries: &[S]) {
+    frame(out, kind::INVENTORY, |o| StrList::put(o, entries));
+}
+
+/// Total wire byte length of a keeper frame (`len | kind | call_id | payload`)
+/// from its 4-byte length prefix.
+pub fn keeper_frame_len(len_prefix: &[u8; 4]) -> Result<usize, DecodeError> {
+    let body = u32::from_le_bytes(*len_prefix) as usize;
+    let total = body.checked_add(4).ok_or(DecodeError::TooLarge(usize::MAX))?;
+    if total < KEEPER_HEADER {
+        return Err(DecodeError::Truncated);
+    }
+    if total > MAX_FRAME {
+        return Err(DecodeError::TooLarge(total));
+    }
+    Ok(total)
+}
+
+/// Wraps an already-encoded plain protocol frame (`len | kind | payload`) into
+/// a keeper frame (`len+8 | kind | call_id: u64 LE | payload`).
+pub fn wrap_keeper_frame(call_id: u64, plain_frame: &[u8], out: &mut Vec<u8>) {
+    debug_assert!(plain_frame.len() >= HEADER);
+    let body_len = (plain_frame.len() - 4 + 8) as u32;
+    out.clear();
+    out.reserve(plain_frame.len() + 8);
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(&plain_frame[4..6]);
+    out.extend_from_slice(&call_id.to_le_bytes());
+    out.extend_from_slice(&plain_frame[6..]);
+}
+
+/// Encodes `msg` directly as a keeper frame with `call_id`.
+pub fn encode_keeper_msg(call_id: u64, msg: Msg<'_>, out: &mut Vec<u8>) {
+    let mut plain = Vec::new();
+    msg.encode(&mut plain);
+    wrap_keeper_frame(call_id, &plain, out);
+}
+
+/// Unwraps a keeper frame (`len | kind | call_id | payload`) into
+/// `(call_id, plain_frame)` stored in `scratch` (which can then be decoded via
+/// [`decode`]).
+pub fn unwrap_keeper_frame<'a>(frame: &[u8], scratch: &'a mut Vec<u8>) -> Result<(u64, &'a [u8]), DecodeError> {
+    if frame.len() < KEEPER_HEADER {
+        return Err(DecodeError::Truncated);
+    }
+    if frame.len() > MAX_FRAME {
+        return Err(DecodeError::TooLarge(frame.len()));
+    }
+    let body = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if body.checked_add(4) != Some(frame.len()) {
+        return Err(DecodeError::Truncated);
+    }
+    let call_id = u64::from_le_bytes([
+        frame[6], frame[7], frame[8], frame[9], frame[10], frame[11], frame[12], frame[13],
+    ]);
+    let plain_body = (frame.len() - 12) as u32;
+    scratch.clear();
+    scratch.reserve(frame.len() - 8);
+    scratch.extend_from_slice(&plain_body.to_le_bytes());
+    scratch.extend_from_slice(&frame[4..6]);
+    scratch.extend_from_slice(&frame[14..]);
+    Ok((call_id, scratch.as_slice()))
+}
+
+/// Decodes a keeper frame into `(call_id, Msg)` using `scratch` for the
+/// stripped plain frame backing buffer.
+pub fn decode_keeper_frame<'a>(frame: &[u8], scratch: &'a mut Vec<u8>) -> Result<(u64, Msg<'a>), DecodeError> {
+    let (call_id, plain) = unwrap_keeper_frame(frame, scratch)?;
+    let msg = decode(plain)?;
+    Ok((call_id, msg))
 }
 
 /// Encodes an `Exec` frame straight from the sender's slices.
@@ -1497,6 +1945,36 @@ impl Msg<'_> {
                 put_u32(o, signal);
             }),
             Msg::Remove { id } => frame(out, kind::REMOVE, |o| put_str(o, id)),
+            Msg::Go { id } => frame(out, kind::GO, |o| put_str(o, id)),
+            Msg::SpawnKeeper { pod_id, cgroup_parent } => frame(out, kind::SPAWN_KEEPER, |o| {
+                put_str(o, pod_id);
+                put_str(o, cgroup_parent);
+            }),
+            Msg::KeeperStarted { pod_id, pid, starttime } => frame(out, kind::KEEPER_STARTED, |o| {
+                put_str(o, pod_id);
+                put_u32(o, pid);
+                put_u64(o, starttime);
+            }),
+            Msg::Attach => frame(out, kind::ATTACH, |_| {}),
+            Msg::KeeperHello { protocol, pod_id, pid, starttime } => frame(out, kind::KEEPER_HELLO, |o| {
+                o.extend_from_slice(&protocol.to_le_bytes());
+                put_str(o, pod_id);
+                put_u32(o, pid);
+                put_u64(o, starttime);
+            }),
+            Msg::InventoryQuery => frame(out, kind::INVENTORY_QUERY, |_| {}),
+            Msg::Inventory(list) => frame(out, kind::INVENTORY, |o| {
+                put_u32(o, list.count);
+                o.extend_from_slice(list.raw);
+            }),
+            Msg::NetnsPin { pod_id } => frame(out, kind::NETNS_PIN, |o| put_str(o, pod_id)),
+            Msg::NetnsPinned { path, inode } => frame(out, kind::NETNS_PINNED, |o| {
+                put_str(o, path);
+                put_u64(o, inode);
+            }),
+            Msg::NetnsUnpin { pod_id } => frame(out, kind::NETNS_UNPIN, |o| put_str(o, pod_id)),
+            Msg::ReopenLog { id } => frame(out, kind::REOPEN_LOG, |o| put_str(o, id)),
+            Msg::Resume => frame(out, kind::RESUME, |_| {}),
             Msg::SetTime(ns) => frame(out, kind::SET_TIME, |o| put_u64(o, ns)),
             Msg::Input { id, data } => frame(out, kind::INPUT, |o| {
                 put_str(o, id);
@@ -1877,6 +2355,18 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         }),
         kind::KILL => Msg::Kill { id: r.str()?, signal: r.u32()? },
         kind::REMOVE => Msg::Remove { id: r.str()? },
+        kind::GO => Msg::Go { id: r.str()? },
+        kind::SPAWN_KEEPER => Msg::SpawnKeeper { pod_id: r.str()?, cgroup_parent: r.str()? },
+        kind::KEEPER_STARTED => Msg::KeeperStarted { pod_id: r.str()?, pid: r.u32()?, starttime: r.u64()? },
+        kind::ATTACH => Msg::Attach,
+        kind::KEEPER_HELLO => Msg::KeeperHello { protocol: r.u16()?, pod_id: r.str()?, pid: r.u32()?, starttime: r.u64()? },
+        kind::INVENTORY_QUERY => Msg::InventoryQuery,
+        kind::INVENTORY => Msg::Inventory(r.list()?),
+        kind::NETNS_PIN => Msg::NetnsPin { pod_id: r.str()? },
+        kind::NETNS_PINNED => Msg::NetnsPinned { path: r.str()?, inode: r.u64()? },
+        kind::NETNS_UNPIN => Msg::NetnsUnpin { pod_id: r.str()? },
+        kind::REOPEN_LOG => Msg::ReopenLog { id: r.str()? },
+        kind::RESUME => Msg::Resume,
         kind::SET_TIME => Msg::SetTime(r.u64()?),
         kind::INPUT => Msg::Input { id: r.str()?, data: r.bytes()? },
         kind::CLOSE_STDIN => Msg::CloseStdin { id: r.str()? },
@@ -2087,6 +2577,20 @@ mod tests {
         assert_eq!(normal, old, "a normal start's frame is unchanged");
         round(Msg::AwaitStart { id: "c1" });
         round(Msg::CancelStart { id: "c1" });
+        round(Msg::Go { id: "c1" });
+        let pod = "a".repeat(64);
+        round(Msg::SpawnKeeper { pod_id: &pod, cgroup_parent: "/kubepods/burstable/pod1" });
+        round(Msg::NetnsPin { pod_id: &pod });
+        round(Msg::NetnsPinned { path: "/run/netns/kiri-aaaa", inode: 4026532999 });
+        round(Msg::NetnsUnpin { pod_id: &pod });
+        round(Msg::ReopenLog { id: "c1" });
+        round(Msg::KeeperStarted { pod_id: &pod, pid: 4321, starttime: 987_654 });
+        round(Msg::Attach);
+        round(Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 4321, starttime: 987_654 });
+        round(Msg::InventoryQuery);
+        let mut inv_raw = Vec::new();
+        StrList::put(&mut inv_raw, &["holder\t100\t12345", "c1\t101\t12346"]);
+        round(Msg::Inventory(StrList { count: 2, raw: &inv_raw[4..] }));
         round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n" });
         round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));
         round(Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }));
@@ -2875,5 +3379,124 @@ mod tests {
             fmt_err_chain(&dup_outer),
             format!("context: failed to unpack `/tmp/layer/a`: {want_root}")
         );
+    }
+
+    #[test]
+    fn keeper_record_round_trips_and_rejects_malformed() {
+        let pod_id = "a".repeat(64);
+        let rec = KeeperRecord {
+            pod_id: pod_id.clone(),
+            pid: 4242,
+            starttime: 987654321,
+            cgroup_parent: "/kubepods/burstable/pod1".into(),
+            protocol: KEEPER_PROTOCOL,
+            exe_dev: 2049,
+            exe_ino: 123456,
+            daemon_dev: 2049,
+            daemon_ino: 654321,
+        };
+        let encoded = rec.encode();
+        assert_eq!(KeeperRecord::parse(&encoded), Some(rec.clone()));
+        assert_eq!(KeeperRecord::parse(""), None);
+        assert_eq!(KeeperRecord::parse(&encoded[..encoded.len() / 2]), None, "truncated record must fail");
+        assert_eq!(KeeperRecord::parse(&format!("{encoded}pid=1\n")), None, "duplicate field must fail");
+        assert_eq!(KeeperRecord::parse(&encoded.replace("pid=4242", "pid=0")), None, "pid 0 must fail");
+        assert_eq!(KeeperRecord::parse(&encoded.replace(&pod_id, "short")), None, "non-64-hex pod_id must fail");
+        assert_eq!(KeeperRecord::parse(&encoded.replace("/kubepods/burstable/pod1", "/kubepods\x00bad")), None, "control char must fail");
+        assert!(!is_valid_pod_id("not-hex"));
+        assert!(!is_valid_pod_id(&"a".repeat(63)));
+        assert!(is_valid_pod_id(&pod_id));
+    }
+
+    #[test]
+    fn keeper_frames_round_trip_with_call_ids_and_frozen_fixtures_while_agent_frames_stay_unchanged() {
+        // Frozen node-agent Shutdown frame: 4-byte len (2) | 2-byte kind (SHUTDOWN = 16).
+        let mut agent_shutdown = Vec::new();
+        Msg::Shutdown.encode(&mut agent_shutdown);
+        assert_eq!(agent_shutdown, [2, 0, 0, 0, (kind::SHUTDOWN & 0xff) as u8, (kind::SHUTDOWN >> 8) as u8]);
+
+        // Frozen keeper Shutdown frame with call_id = 7:
+        // len = 10 (2 kind + 8 call_id) | kind | call_id LE.
+        let mut keeper_shutdown = Vec::new();
+        encode_keeper_msg(7, Msg::Shutdown, &mut keeper_shutdown);
+        assert_eq!(
+            keeper_shutdown,
+            [
+                10, 0, 0, 0,
+                (kind::SHUTDOWN & 0xff) as u8, (kind::SHUTDOWN >> 8) as u8,
+                7, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        let hdr: [u8; 4] = keeper_shutdown[..4].try_into().unwrap();
+        assert_eq!(keeper_frame_len(&hdr).unwrap(), keeper_shutdown.len());
+        let mut scratch = Vec::new();
+        assert_eq!(decode_keeper_frame(&keeper_shutdown, &mut scratch).unwrap(), (7, Msg::Shutdown));
+
+        // Frozen KeeperHello with call_id = 42.
+        let pod = "b".repeat(64);
+        let mut wire = Vec::new();
+        encode_keeper_msg(
+            42,
+            Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 100, starttime: 200 },
+            &mut wire,
+        );
+        let (cid, msg) = decode_keeper_frame(&wire, &mut scratch).unwrap();
+        assert_eq!(cid, 42);
+        assert_eq!(msg, Msg::KeeperHello { protocol: KEEPER_PROTOCOL, pod_id: &pod, pid: 100, starttime: 200 });
+
+        // Inventory with call_id = 99 via wrap_keeper_frame.
+        let mut plain_inv = Vec::new();
+        encode_inventory(&mut plain_inv, &["h\t1\t2\t/kiri-pods/h"]);
+        wrap_keeper_frame(99, &plain_inv, &mut wire);
+        let (cid, msg) = decode_keeper_frame(&wire, &mut scratch).unwrap();
+        assert_eq!(cid, 99);
+        match msg {
+            Msg::Inventory(list) => assert_eq!(list.iter().collect::<Vec<_>>(), ["h\t1\t2\t/kiri-pods/h"]),
+            other => panic!("expected Inventory, got {other:?}"),
+        }
+
+        // Truncated keeper frame (< KEEPER_HEADER) is rejected.
+        assert_eq!(keeper_frame_len(&[2, 0, 0, 0]), Err(DecodeError::Truncated));
+
+        // Resume round-trips with call_id.
+        encode_keeper_msg(101, Msg::Resume, &mut wire);
+        assert_eq!(decode_keeper_frame(&wire, &mut scratch).unwrap(), (101, Msg::Resume));
+    }
+
+    #[test]
+    fn keeper_inventory_entry_and_protocol_validation_helpers() {
+        let entry = KeeperInventoryEntry {
+            id: "a".repeat(64),
+            kind: "container".into(),
+            pid: 1234,
+            starttime: 56789,
+            cgroup: "/kubepods/burstable/pod1/ctr1".into(),
+            netns_inode: 4026532200,
+            state: "running".into(),
+            exit_code: 0,
+            oom_killed: false,
+            exited_at_ns: 0,
+            layers: vec!["sha256:aaa".into(), "sha256:bbb".into()],
+            log_bytes_written: 4096,
+            log_bytes_dropped: 12,
+            backpressure_ms: 5,
+            detached_ms: 250,
+        };
+        let line = entry.encode_line();
+        assert_eq!(KeeperInventoryEntry::parse_line(&line), Some(entry));
+        // Backwards-compatible 4-field line still parses.
+        let legacy = KeeperInventoryEntry::parse_line("h1\t42\t99\t/kiri-pods/h1").unwrap();
+        assert_eq!((legacy.id.as_str(), legacy.pid, legacy.starttime), ("h1", 42, 99));
+
+        assert!(check_keeper_protocol(KEEPER_PROTOCOL).is_ok());
+        let mismatch = check_keeper_protocol(KEEPER_PROTOCOL + 1).unwrap_err();
+        let msg = mismatch.to_string();
+        assert!(msg.contains("drain the node") && msg.contains("kiri keeper restart"), "{msg}");
+
+        // Unknown run_flags bit is outside ALL_KNOWN; unknown net_opts key is rejected.
+        assert_eq!(run_flags::ALL_KNOWN & (1 << 31), 0);
+        assert!(net_opts::is_known_key(net_opts::POD_ID));
+        assert!(net_opts::is_known_key(net_opts::NETNS_PATH));
+        assert!(!net_opts::is_known_key("future_unknown_opt"));
     }
 }
