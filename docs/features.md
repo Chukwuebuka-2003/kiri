@@ -276,8 +276,8 @@ To trust a private certificate authority at a Kiri Share edge only, set `KIRI_SH
   `docker exporter does not currently support exporting manifest lists`:
   Kiri's builder loads one platform into Kiri per build. Build each
   platform with its own `--platform`, or write all of them to an OCI
-  archive with `-o type=oci,dest=image.tar` (Kiri's `docker load` does not
-  read OCI archives).
+  archive with `-o type=oci,dest=image.tar` and load it with
+  `docker load -i image.tar`; Kiri reads OCI image-layout archives.
 
 - **A build that cannot reach a registry says `not found`.** When BuildKit
   cannot reach the registry (for example, no DNS in the builder), a base
