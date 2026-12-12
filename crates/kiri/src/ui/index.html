@@ -7417,19 +7417,12 @@ function removeImage(name) {
   scrim.querySelector("[data-go], [data-close]")?.focus();
 }
 
-function renderImages() {
-  // A finished pull's row stays until the list has its image.
-  for (const [n, p] of ui.pulls) if (p.phase === "done" && (ui.images.some((i) => i.RepoTags?.includes(n)) || Date.now() - p.end > 5000)) ui.pulls.delete(n);
-  const items = sortBy(listed("images"), "images", IMAGE_SORT), pulls = [...ui.pulls.values()].reverse();
-  if (!kept("images").length && !pulls.length) return renderEmpty("images");
-  if (!items.length && !pulls.length) return noMatch();
-  const rows = pulls.map(pullRow), lit = { n: 0 };
-  for (const i of items) {
-    const name = imgKey(i);
-    const [repo, tag] = untagged(i) ? ["<none>", ""] : split(name);
-    const picked = ui.picked && (i.RepoTags || []).some((t) => t === ui.picked || t === `${ui.picked}:latest`);
-    rows.push(`<tr class="row${picked ? " picked" : ""}${chosen("images", i)}" data-rowopen="img" data-key="${esc(name)}"${pickAt("images", i)}>
-      ${pickCell("images", i)}<td class="clip"><div class="name" data-img="${esc(name)}" title="${esc(repo)}">${tile(i.icon)}<div><span class="link">${esc(repo)}</span></div></div></td>
+function imageRow(i, lit, member = false) {
+  const name = imgKey(i);
+  const [repo, tag] = untagged(i) ? ["<none>", ""] : split(name);
+  const picked = ui.picked && (i.RepoTags || []).some((t) => t === ui.picked || t === `${ui.picked}:latest`);
+  return `<tr class="row${member ? " member" : ""}${picked ? " picked" : ""}${chosen("images", i)}" data-rowopen="img" data-key="${esc(name)}"${pickAt("images", i)}>
+      ${pickCell("images", i)}<td class="clip"><div class="name" data-img="${esc(name)}" title="${esc(repo)}">${member ? `<span class="tree${member === "last" ? " last" : ""}" aria-hidden="true"></span>` : ""}${tile(i.icon)}<div><span class="link">${esc(repo)}</span></div></div></td>
       <td class="clip col-tag">${untagged(i) ? `<span class="tag none">${tr("untagged")}</span>` : tagPill(tag)}</td>
       ${usedCell(i, lit)}
       <td class="mono muted col-id col-tight"><span class="sel">${esc(short(i.Id))}</span>${copyBtn(i.Id, tr("image ID"))}</td>
@@ -7440,7 +7433,38 @@ function renderImages() {
         ${runBtn(name, true)}
         ${ibtn("pull", tr("Pull"), `data-pull="${esc(name)}" ${pulling(name) || untagged(i) ? "disabled" : ""}`)}
         ${ibtn("trash", tr("Remove"), `data-rmi="${esc(name)}"`, "danger")}
-      </div></td></tr>`);
+      </div></td></tr>`;
+}
+
+function renderImages() {
+  // A finished pull's row stays until the list has its image.
+  for (const [n, p] of ui.pulls) if (p.phase === "done" && (ui.images.some((i) => i.RepoTags?.includes(n)) || Date.now() - p.end > 5000)) ui.pulls.delete(n);
+  const items = sortBy(listed("images"), "images", IMAGE_SORT), pulls = [...ui.pulls.values()].reverse();
+  if (!kept("images").length && !pulls.length) return renderEmpty("images");
+  if (!items.length && !pulls.length) return noMatch();
+  const byRepo = new Map();
+  for (const i of items) {
+    if (untagged(i)) continue;
+    const repo = split(imgKey(i))[0];
+    if (!byRepo.has(repo)) byRepo.set(repo, []);
+    byRepo.get(repo).push(i);
+  }
+  const rows = pulls.map(pullRow), lit = { n: 0 }, seenRepo = new Set();
+  for (const i of items) {
+    const repo = untagged(i) ? "" : split(imgKey(i))[0];
+    const members = repo ? byRepo.get(repo) : null;
+    if (!members || members.length < 2) {
+      rows.push(imageRow(i, lit));
+      continue;
+    }
+    if (seenRepo.has(repo)) continue;
+    seenRepo.add(repo);
+    const key = `img:${repo}`, open = !ui.collapsed.has(key) || !!ui.filter;
+    const seenIds = new Set();
+    let totalSize = 0;
+    for (const m of members) if (!seenIds.has(m.Id)) { seenIds.add(m.Id); totalSize += m.Size || 0; }
+    rows.push(`<tr class="row group" data-group="${esc(key)}" aria-expanded="${open}">${CK0}<td class="clip"><div class="name" title="${esc(repo)}">${foldBtn(open, open ? `${tr("Hide")} ${esc(repo)}` : `${tr("Show")} ${esc(repo)}`)}${tile(members[0].icon)}<div><b>${esc(repo)}</b></div></div></td><td class="clip col-tag"><span class="muted">${trn(members.length, "{n} image", "{n} images")}</span></td><td class="col-tight"></td><td class="col-id col-tight"></td><td class="r num col-tight">${size(totalSize)}</td><td class="muted col-created col-tight"></td><td class="muted col-tight"></td><td class="actions"></td></tr>`);
+    if (open) rows.push(...members.map((m, idx) => imageRow(m, lit, idx === members.length - 1 ? "last" : true)));
   }
   const agoSample = [tr("just now"), tr("yesterday"), tr("{n} min ago", { n: 59 }), tr("{n} days ago", { n: 24 })];
   // Prioritise Repository and Tag while keeping ID, Size, Created, and Pulled compact.
