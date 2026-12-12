@@ -13,6 +13,11 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1344 UI: capture Tab and Shift+Tab in the container Terminal prompt (unreleased)
+- Fixes: #1344 (pressing `Tab` or `Shift+Tab` inside the container detail Terminal tab's `#term-in` prompt moved focus out of the prompt to the search bar and other window controls because the keydown listener only intercepted `ArrowUp` and `ArrowDown`. Captures unmodified `Tab` / `Shift+Tab` with `preventDefault()` while letting `Escape` blur the prompt for keyboard navigation)
+- Caused: none known
+- Caused by: -
+- Check: `tests/ui/detail-terminal-focus.js`
 ### #1135 Machines: keep an image user that already has the host uid (unreleased)
 - Fixes: #1214 (`kiri machine create --image` renamed an image user with the host uid to the host user and moved its home into the homes folder, so a machine brought over from OrbStack lost its user and home; on Alpine it failed with "the user ... could not be added")
 - Caused: none known

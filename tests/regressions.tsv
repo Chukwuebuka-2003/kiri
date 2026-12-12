@@ -744,3 +744,4 @@ crates/kiri/src/setup.rs::unconfigured_homebrew_plugin_dir_does_not_suppress_kir
 crates/kiri/src/main.rs::missing_window_binary_guides_kiri_ui_install	#532	kiri Linux .deb and .rpm bundled kiri-window and recommended GTK 3 and WebKitGTK 4.1 on default installs instead of shipping kiri headless with an optional kiri-ui package
 machine-existing-user	#1214	kiri machine create --image renamed an image user that already had the host uid to the host user and moved its home into the homes folder, so a machine brought over from OrbStack lost its user and home
 crates/kiri/src/machine.rs::shell_user_runs_as_whoever_the_machine_has_with_its_home	#1214	kiri machine shell ran as the host user name with HOME in the homes folder, not as the image user the machine kept with its own home
+tests/ui/detail-terminal-focus.js	#1344	pressing Tab or Shift+Tab in a container's Terminal prompt moved focus out of #term-in to the search box and other controls

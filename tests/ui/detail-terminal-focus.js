@@ -30,6 +30,22 @@ setTimeout(() => {
     lists([container]);
     check(document.activeElement === search, "the prompt took focus");
   });
+  test("Tab and Shift+Tab stay in the terminal prompt while Escape leaves it", () => {
+    input.focus();
+    const tab = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    input.dispatchEvent(tab);
+    check(tab.defaultPrevented, "Tab was not captured by the terminal prompt");
+    check(document.activeElement === input, "Tab moved focus out of the terminal prompt");
+    const shiftTab = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    input.dispatchEvent(shiftTab);
+    check(shiftTab.defaultPrevented, "Shift+Tab was not captured by the terminal prompt");
+    check(document.activeElement === input, "Shift+Tab moved focus out of the terminal prompt");
+    const ctrlTab = new KeyboardEvent("keydown", { key: "Tab", ctrlKey: true, bubbles: true, cancelable: true });
+    input.dispatchEvent(ctrlTab);
+    check(!ctrlTab.defaultPrevented, "Ctrl+Tab should not be swallowed");
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    check(document.activeElement !== input, "Escape did not blur the terminal prompt");
+  });
   test("a stopped container has no active command prompt", () => {
     input.focus();
     lists([{ ...container, State: "exited" }]);

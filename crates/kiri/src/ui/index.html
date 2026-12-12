@@ -4271,6 +4271,14 @@ termEl.querySelector("#term-form").addEventListener("submit", (ev) => {
 });
 termEl.querySelector("#term-in").addEventListener("input", scrollTermToPrompt);
 termEl.querySelector("#term-in").addEventListener("keydown", (ev) => {
+  if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    ev.preventDefault();
+    return;
+  }
+  if (ev.key === "Escape" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    ev.target.blur();
+    return;
+  }
   const t = ui.detail?.term;
   if (!t || !["ArrowUp", "ArrowDown"].includes(ev.key)) return;
   ev.preventDefault();
