@@ -430,7 +430,8 @@ fn valid_plugin_id(id: &str) -> bool {
 }
 
 fn safe_plugin_url_host(url: &str) -> Option<String> {
-    if url.len() > 2048 || url.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+    // Printable ASCII only and no backslash anywhere, as the engine's own `url_host` asks.
+    if url.len() > 2048 || url.bytes().any(|b| !b.is_ascii_graphic() || b == b'\\') {
         return None;
     }
     let rest = url.strip_prefix("https://")?;
@@ -447,6 +448,51 @@ fn safe_plugin_url_host(url: &str) -> Option<String> {
         return None;
     }
     Some(host.to_ascii_lowercase())
+}
+
+/// A public DNS name: the rule the engine's own `public_host` uses for the
+/// addresses a plugin may have the window open.
+fn public_plugin_host(s: &str) -> bool {
+    let labels: Vec<&str> = s.split('.').collect();
+    if s.len() > 253 || labels.len() < 2 {
+        return false;
+    }
+    let valid_label = |l: &&str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && !matches!(*l, "localhost" | "localhost4" | "localhost6")
+    };
+    if !labels.iter().all(valid_label) {
+        return false;
+    }
+    let Some(&tld) = labels.last() else {
+        return false;
+    };
+    let valid_tld = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
+        || tld
+            .strip_prefix("xn--")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    valid_tld
+        && !matches!(tld, "localdomain" | "localhost" | "local" | "internal" | "lan" | "home" | "corp")
+        && s != "home.arpa"
+        && !s.ends_with(".home.arpa")
+}
+
+/// Plugin `id` may have the window open `url` (whose host is `host`): one of
+/// its declared sites, its homepage, or the address of one of its own live shares.
+fn plugin_may_open(p: &Value, id: &str, url: &str, host: &str) -> bool {
+    if p["id"] != id || p["on"] != true || safe_plugin_url_host(url).as_deref() != Some(host) {
+        return false;
+    }
+    p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == host))
+        || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host)
+        || (public_plugin_host(host)
+            && p["places"]["share"].as_array().is_some_and(|a| !a.is_empty())
+            && p["shares"].as_object().is_some_and(|m| {
+                m.values().any(|s| s["state"] == "live" && s["url"].as_str().and_then(safe_plugin_url_host).is_some_and(|h| h == host))
+            }))
 }
 
 fn handle_plugin_cmd(action: String, id: String, value: Value) {
@@ -538,14 +584,7 @@ fn handle_plugin_cmd(action: String, id: String, value: Value) {
                 && let Ok(r) = client::request("GET", "/kiri/plugins", None)
                 && r.ok()
             {
-                let allowed = r.json()["plugins"].as_array().is_some_and(|arr| {
-                    arr.iter().any(|p| {
-                        p["id"] == id
-                            && p["on"] == true
-                            && (p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &host))
-                                || p["homepage"].as_str().and_then(safe_plugin_url_host).is_some_and(|home| home == host))
-                    })
-                });
+                let allowed = r.json()["plugins"].as_array().is_some_and(|arr| arr.iter().any(|p| plugin_may_open(p, &id, url, &host)));
                 if allowed {
                     crate::app::open_url(url);
                 }
@@ -2946,5 +2985,64 @@ mod notes_url_tests {
         // Docker Desktop uninstalled while kiri-win is running: transitions back to 0 and triggers heal.
         assert!(super::external_plugins_changed(&slot, 0));
         assert!(!super::external_plugins_changed(&slot, 0));
+    }
+}
+
+#[cfg(test)]
+mod plugin_open_tests {
+    use super::{plugin_may_open, public_plugin_host, safe_plugin_url_host};
+    use serde_json::json;
+
+    fn may(p: &serde_json::Value, id: &str, url: &str) -> bool {
+        safe_plugin_url_host(url).is_some_and(|h| plugin_may_open(p, id, url, &h))
+    }
+
+    #[test]
+    fn a_plugin_may_open_its_own_live_share_and_nothing_near_it() {
+        let p = json!({
+            "id": "cf", "on": true, "sites": ["api.cloudflare.com"], "homepage": "https://runkiri.com/plugins/",
+            "places": { "share": [{ "name": "cloudflare" }] },
+            "shares": {
+                "web": { "state": "live", "url": "https://web-80.example.com" },
+                "old": { "state": "stopping", "url": "https://old-80.example.com" },
+                "lan": { "state": "live", "url": "https://box.lan" },
+            },
+        });
+        assert!(may(&p, "cf", "https://web-80.example.com/"));
+        assert!(may(&p, "cf", "https://web-80.example.com:443/path?q=1"));
+        assert!(may(&p, "cf", "https://api.cloudflare.com/x"));
+        assert!(may(&p, "cf", "https://runkiri.com/plugins/"));
+        for bad in [
+            "https://old-80.example.com/",          // not live
+            "https://box.lan/",                     // live, but not a public name
+            "https://other.example.com/",           // not this plugin's
+            "http://web-80.example.com/",           // not https
+            "https://web-80.example.com:8443/",     // another port
+            "https://user@web-80.example.com/",     // userinfo
+            "https://web-80.example.com/a\\b",      // backslash in the path
+            "https://web-80.example.com/caf\u{e9}", // not ASCII
+            "https://web-80.example.com/a b",       // a space
+        ] {
+            assert!(!may(&p, "cf", bad), "{bad} should be refused");
+        }
+        // Another plugin's id, a plugin that is off, and one that isn't a way to share.
+        assert!(!may(&p, "other", "https://web-80.example.com/"));
+        let mut off = p.clone();
+        off["on"] = json!(false);
+        assert!(!may(&off, "cf", "https://web-80.example.com/"));
+        let mut no_share = p.clone();
+        no_share["places"]["share"] = json!([]);
+        assert!(!may(&no_share, "cf", "https://web-80.example.com/"));
+        assert!(may(&no_share, "cf", "https://api.cloudflare.com/x"));
+    }
+
+    #[test]
+    fn public_host_names_only() {
+        for ok in ["example.com", "web-8080.example.co.uk", "site.xn--p1ai"] {
+            assert!(public_plugin_host(ok), "{ok}");
+        }
+        for bad in ["", "intranet", "localhost", "app.localhost", "box.local", "svc.internal", "router.lan", "x.home.arpa", "127.0.0.1", "*.example.com", "-a.example.com"] {
+            assert!(!public_plugin_host(bad), "{bad}");
+        }
     }
 }

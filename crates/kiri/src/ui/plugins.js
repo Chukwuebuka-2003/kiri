@@ -201,12 +201,140 @@ th.plcol .plth{display:inline-flex;align-items:center;gap:5px}
 .plplaces{display:flex;gap:4px;flex-wrap:wrap}
 .plplaces span{font:600 10.5px/1 var(--ui-font);padding:3px 5px;border-radius:4px;background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--muted)}
 .plerr{color:var(--red-text);font-size:var(--fs-small);margin-top:2px}
-.pl-shwrap{display:inline-flex;align-items:center;gap:4px;max-width:100%}
-.pl-shcaret{opacity:.65;font-size:var(--fs-small);margin-left:2px;line-height:1}
-.pl-shtag{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:6px;border:1px solid color-mix(in srgb,var(--green,#3ecf8e) 30%,transparent);background:color-mix(in srgb,var(--green,#3ecf8e) 12%,transparent);color:var(--text);font:500 11.5px/1 var(--ui-font);cursor:pointer;white-space:nowrap}
-.pl-shtag:hover{background:color-mix(in srgb,var(--green,#3ecf8e) 20%,transparent)}
-.pl-shadd{display:inline-flex;align-items:center;justify-content:center;gap:2px;height:22px;padding:0 5px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--muted);font:600 11px/1 var(--ui-font);cursor:pointer}
-.pl-shadd:hover{color:var(--text);background:color-mix(in srgb,var(--text) 7%,transparent)}
+.pmk{display:inline-grid;place-items:center;flex:none;overflow:hidden;color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.08)}
+.pmk svg{fill:currentColor}
+.shs{display:inline-flex;align-items:center;height:24px;margin-inline-start:-7px;border-radius:7px;max-width:calc(100% + 14px);min-width:0}
+.shs .go,.shs .pick{display:inline-flex;align-items:center;gap:6px;height:24px;border:0;background:none;color:var(--muted);cursor:pointer;font:500 var(--fs) var(--ui-font)}
+.shs .go{padding:0 3px 0 6px;border-radius:7px 0 0 7px;min-width:0;overflow:hidden;white-space:nowrap;gap:4px}
+.shs .go .w{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.shs .go .n,.shs .go .marks,.shs .go .led{flex:none}
+.shs .go .n{margin-inline-start:0}
+/* Kiri's sized tables put "…" on a cell whose content passes its edge: the share button may use the cell's padding. */
+table.sized td.col-share:has(.shs),td:has(>.shs){text-overflow:clip}
+.shs .pick{width:24px;justify-content:center;border-radius:0 7px 7px 0;opacity:0;flex:none}
+.shs .pick svg{width:10px;height:10px;transform:rotate(90deg);fill:currentColor}
+tr:hover .shs .pick,.shs .pick.on,.shs.open .pick{opacity:1}
+.shs:hover,.shs.open{background:color-mix(in srgb,var(--sun) 12%,transparent)}
+.shs:hover .go,.shs:hover .pick,.shs.open .go,.shs.open .pick{color:var(--sun-text)}
+.shs .pick:hover,.shs .pick.on{background:color-mix(in srgb,var(--sun) 16%,transparent)}
+.shs .go>svg.i{width:13px;height:13px;fill:currentColor}
+.shs .pmk{box-shadow:none}
+.shs.live .go{color:var(--moss)}
+.shs.wait .go{color:var(--sun-text)}
+.shs .go .sh-spin{width:11px;height:11px}
+.plpop .sh-spin{width:11px;height:11px}
+.plpop .ln.wait{display:inline-flex;align-items:center;gap:6px;color:var(--sun-text);cursor:default}
+.plpop .btn .sh-spin{margin-inline-end:6px}
+.shs.live:hover,.shs.live.open{background:color-mix(in srgb,var(--moss) 13%,transparent)}
+.shs.live:hover .go,.shs.live:hover .pick,.shs.live.open .go,.shs.live.open .pick{color:var(--moss)}
+.shs.live .pick:hover,.shs.live .pick.on{background:color-mix(in srgb,var(--moss) 18%,transparent)}
+.shs .led,.plpop .led{position:relative;width:6px;height:6px;border-radius:50%;background:var(--moss);flex:none}
+.shs .led::after,.plpop .led::after{content:"";position:absolute;inset:0;border-radius:50%;background:var(--moss);animation:var(--beat)}
+.shs .marks,.plpop .marks{display:inline-flex}
+/* Kiri Share live in the cell: Kiri's own green globe, as its own cell shows it; plugin ways keep their tiles. */
+.shs .marks{align-items:center}
+.shs .marks>svg+.pmk,.shs .marks>.pmk+svg{margin-inline-start:2px}
+.shs .marks>svg{width:13px;height:13px;flex:none;fill:currentColor}
+.shs .marks .pmk+.pmk,.plpop .marks .pmk+.pmk{margin-inline-start:-4px;box-shadow:0 0 0 1.5px var(--bg)}
+.plpop{position:fixed;z-index:8;width:372px;border-radius:12px;background:var(--raised);border:1px solid var(--line);box-shadow:0 18px 50px rgba(0,0,0,.55);overflow:visible;font:500 var(--fs) var(--ui-font);color:var(--text)}
+.plpop .ph2{display:flex;align-items:center;gap:8px;padding:12px 14px 10px}
+.plpop .ph2 .t{font-weight:650;font-size:var(--fs);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plpop .port{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:6px;background:var(--panel);border:1px solid var(--line);font:500 var(--fs-small) var(--mono-font);color:var(--text)}
+.plpop .pdd{position:relative}
+.plpop .port.dd{gap:5px;cursor:pointer;height:24px}
+.plpop .port.dd svg{width:8px;height:8px;transform:rotate(90deg);fill:var(--faint)}
+.plpop .port.dd:hover,.plpop .port.dd.on{border-color:var(--faint)}
+/* The picker keeps the place it opened at; when the window is short its middle scrolls. */
+.plpop:has(>.pbody){display:flex;flex-direction:column}
+.plpop>.ph2,.plpop>.pf{flex:none}
+.plpop>.pbody{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.plpop .pmenu{position:absolute;right:0;top:28px;z-index:2;min-width:220px;padding:5px;border-radius:10px;background:var(--raised);border:1px solid var(--line);box-shadow:0 14px 40px rgba(0,0,0,.5)}
+.plpop .pmenu button{display:flex;align-items:center;gap:8px;width:100%;height:28px;padding:0 9px;border:0;border-radius:6px;background:transparent;color:var(--text);font:500 var(--fs) var(--ui-font);text-align:start;cursor:pointer}
+.plpop .pmenu button:hover{background:var(--blue);color:#fff}
+.plpop .pmenu button:hover .in{color:#DCE8FF}
+.plpop .pmenu .ck{width:12px;display:grid;place-items:center}
+.plpop .pmenu .ck svg{width:11px;height:11px;fill:currentColor}
+.plpop .pmenu .mono{font-family:var(--mono-font);font-size:var(--fs-mono)}
+.plpop .pmenu .in{color:var(--faint);font-size:var(--fs-small)}
+.plpop .pm-note{padding:6px 9px 3px;color:var(--faint);font-size:var(--fs-small);border-top:1px solid var(--line);margin-top:4px}
+.plpop .optx .sh-dlg-pwrow .sh-pw-input{min-width:0}
+.plpop .optx .l:has(.purl){align-items:flex-start}
+.plpop .purl{min-width:0}
+.plpop .purl .a{font:500 var(--fs-small) var(--mono-font);color:var(--text);overflow-wrap:anywhere;line-height:16px}
+.plpop .purl .d{color:var(--muted);font-size:var(--fs-small);margin-top:1px}
+.plpop .pl-pwnote{margin:0;padding-inline:2px;font-size:var(--fs-small);color:var(--muted)}
+.plpop .optx .sh-pw{margin:0}
+.plpop .opt{display:flex;gap:11px;align-items:flex-start;padding:9px 14px;cursor:pointer}
+.plpop .opt:hover{background:rgba(255,255,255,.03)}
+.plpop .opt .rd{width:14px;height:14px;border-radius:50%;border:1.5px solid var(--faint);margin-top:3px;flex:none}
+.plpop .opt.on .rd{border:4px solid var(--blue)}
+.plpop .opt .tx{flex:1;min-width:0}
+.plpop .opt .t{font-weight:600;display:flex;align-items:center;gap:7px}
+.plpop .opt .a{font:500 var(--fs-small) var(--mono-font);color:var(--text);margin-top:2px;overflow-wrap:anywhere}
+.plpop .opt .a.lk{display:block;max-width:100%;padding:0;border:0;background:none;color:var(--blue-light);text-align:start;cursor:pointer}
+.plpop .opt .a.lk:hover{text-decoration:underline}
+.plpop .opt .d{color:var(--muted);font-size:var(--fs-small);margin-top:1px}
+.plpop .opt.live{cursor:default;background:color-mix(in srgb,var(--moss) 7%,transparent)}
+.plpop .opt.live .rd{border:0;display:grid;place-items:center}
+.plpop .opt.live .rd .led{width:8px;height:8px}
+.plpop .opt .tag{padding:1px 6px;border-radius:4px;background:color-mix(in srgb,var(--moss) 16%,transparent);color:var(--moss);font:600 10.5px var(--ui-font)}
+.plpop .opt .up{margin-inline-start:auto;color:var(--faint);font-weight:500;font-size:var(--fs-small)}
+.plpop .acts{display:flex;gap:2px;margin:5px 0 0 -7px}
+.plpop .ln{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 7px;border:0;border-radius:5px;background:none;color:var(--muted);font:500 var(--fs-small) var(--ui-font);cursor:pointer}
+.plpop .ln:hover{background:var(--panel);color:var(--text)}
+.plpop .ln.red{color:var(--red-text)}
+.plpop .ln svg{width:12px;height:12px;fill:currentColor}
+.plpop .optx{padding:2px 14px 10px 39px;display:grid;gap:8px}
+.plpop .optx .l{display:flex;align-items:center;gap:10px}
+.plpop .optx .l>span{color:var(--muted);font-size:var(--fs-mono);width:60px;flex:none}
+.plpop .optx.kv{grid-template-columns:max-content minmax(0,1fr);column-gap:12px;align-items:center}
+.plpop .optx.kv .l{display:contents}
+.plpop .optx.kv .l>span{width:auto}
+.plpop .optx.kv .l:has(.purl)>span{align-self:start;line-height:16px}
+.plpop .optx.kv .field{height:26px;min-width:0}
+.plpop .optx.kv .seg{grid-row:auto;grid-column:auto;justify-self:start;overflow:visible}
+.plpop .optx.kv .sw,.plpop .optx.kv select.field{justify-self:start}
+.plpop .purl .d.warn{color:var(--sun-text)}
+.plpop .sw{width:30px;height:18px;border-radius:9px;border:0;background:#3A424C;position:relative;cursor:pointer;flex:none;transition:background .15s}
+.plpop .sw::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s}
+.plpop .sw[aria-checked=true]{background:var(--blue)}
+.plpop .sw[aria-checked=true]::after{transform:translateX(12px)}
+.plpop .seg{display:inline-flex;padding:2px;border-radius:8px;background:var(--bg);border:1px solid var(--line);gap:2px}
+.plpop .seg button{height:21px;padding:0 9px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:600 var(--fs-small) var(--ui-font);cursor:pointer}
+.plpop .seg button:hover{color:var(--text)}
+.plpop .seg button.on{background:var(--raised);color:var(--text);box-shadow:inset 0 0 0 1px var(--line)}
+.plpop .seg button:disabled{opacity:.45;cursor:default}
+.plpop .sec{padding:8px 14px 2px;color:var(--faint);font:600 10.5px var(--ui-font);text-transform:uppercase;letter-spacing:.05em}
+.plpop .more2{padding:8px 14px;color:var(--muted);font-size:var(--fs-mono);display:flex;align-items:center;gap:8px}
+.plpop .lnk{border:0;background:none;padding:0;color:var(--blue-light);cursor:pointer;font:inherit;display:inline-flex;align-items:center;gap:3px}
+.plpop .lnk:hover{text-decoration:underline}
+.plpop .lnk svg{width:11px;height:11px;fill:currentColor}
+.plpop .pf{display:flex;align-items:center;gap:8px;padding:10px 14px;background:rgba(0,0,0,.14);border-top:1px solid var(--line);border-radius:0 0 11px 11px}
+.plpop .pf label{flex:1;display:flex;align-items:center;gap:7px;color:var(--muted);font-size:var(--fs-mono);cursor:pointer}
+.plpop .chk{width:14px;height:14px;border-radius:4px;border:1.5px solid var(--faint);display:grid;place-items:center;flex:none}
+.plpop .chk.on{background:var(--blue);border-color:var(--blue)}
+.plpop .chk.on::after{content:"";width:7px;height:4px;border-left:2px solid #fff;border-bottom:2px solid #fff;transform:rotate(-45deg) translate(1px,-1px)}
+.plpop .btn:disabled{opacity:.5;cursor:default}
+.plpop .lv{padding:13px 14px 12px}
+.plpop .lv+.lv{border-top:1px solid var(--line)}
+.plpop .lv .h{display:flex;align-items:center;gap:8px;font-weight:650;font-size:var(--fs)}
+.plpop .lv .h .sp{flex:1}
+.plpop .lv .h .up{color:var(--faint);font-weight:500;font-size:var(--fs-small)}
+.plpop .url{display:flex;align-items:center;gap:6px;margin-top:10px;height:32px;padding:0 5px 0 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)}
+.plpop .url span{flex:1;min-width:0;font:500 var(--fs-mono) var(--mono-font);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plpop .ib{width:24px;height:24px;display:grid;place-items:center;border-radius:7px;border:0;background:transparent;color:var(--faint);cursor:pointer}
+.plpop .ib:hover{background:var(--raised);color:var(--text)}
+.plpop .ib svg{width:14px;height:14px;fill:currentColor}
+.plpop dl.kv{display:grid;grid-template-columns:96px 1fr;gap:5px 10px;margin:11px 0 0;font-size:var(--fs-mono)}
+.plpop dl.kv dt{color:var(--faint)}
+.plpop dl.kv dd{margin:0;color:var(--text)}
+.plpop .lv .btns{display:flex;gap:6px;margin-top:12px}
+.plpop .lv .btns .sp{flex:1}
+.plpop .btns .btn svg,.plpop .more2 .btn svg{width:13px;height:13px;fill:currentColor;margin-inline-end:5px}
+.menu .pl-shlbl{padding:6px 10px 2px;color:var(--faint);font:600 10.5px var(--ui-font);text-transform:uppercase;letter-spacing:.04em}
+.menu button.pl-shitem{display:flex;align-items:center;gap:8px}
+.menu button.pl-shitem svg.i{width:14px;height:14px;fill:currentColor}
+.menu button.pl-shitem small{margin-inline-start:auto;color:var(--faint);font-size:var(--fs-small);padding-inline-start:14px}
 `;
 document.head.append(css);
 
@@ -695,7 +823,6 @@ function decorateMenu(menu, kind, target) {
   const add = (html) => { const t = document.createElement("template"); t.innerHTML = html; menu.insertBefore(t.content, danger || null); };
 
   const choices = [];
-  if (kind === "container" && target?.State === "running" && target.Ports?.length) choices.push(["share", "Share with", "globe"]);
   if (kind === "compose-project") choices.push(["deploy", "Deploy to", "send"]);
   if (kind === "image") choices.push(["scan", "Scan with", "shieldcheck"]);
   const chosen = choices.filter(([k]) => enabled().some((p) => p.places?.[k]?.length));
@@ -703,6 +830,16 @@ function decorateMenu(menu, kind, target) {
     add(`<div class="plsep"></div>` + chosen.map(([k, l, i]) => `<button class="plsub" role="menuitem" data-plchoice="${k}">${ic(i, "kiriown")}${l}</button>`).join(""));
   }
 
+  if (kind === "container" && target?.State === "running" && pubPorts(target).length && enabled().some((p) => p.places?.share?.length)) {
+    const name = (target.Names?.[0] || "").replace(/^\//, "");
+    const live = liveShares(name).map((x) => x.way);
+    const items = [];
+    for (const w of shareWays()) {
+      if (live.includes(w.id)) continue;
+      items.push(`<button class="pl-shitem" role="menuitem" data-plmenushare="${plEsc(w.id)}|${plEsc(name)}">${tileMark(w.id, 14)}Share on ${plEsc(w.short)}</button>`);
+    }
+    if (items.length) add(`<div class="plsep"></div><div class="pl-shlbl">Share</div>` + items.join(""));
+  }
   const mine = enabled()
     .map((p) => [p, (p.places?.actions || []).filter((a) => a.on === kind && matchesWhen(a.when, kind, target))])
     .filter(([, a]) => a.length);
@@ -771,59 +908,359 @@ function decorateView() {
 }
 
 function decorateShareCells(tbl) {
+  checkStopped();
+  kiriChanged();
   const providers = enabled().filter((p) => p.places?.share?.length);
   if (!providers.length) return;
   tbl.querySelectorAll("tbody tr[data-key]").forEach((tr) => {
     const key = tr.dataset.key;
     const ctr = ctrOf(key);
     const name = ctr ? (ctr.Names?.[0] || key).replace(/^\//, "") : key;
+    // Kiri's own cell stays (hidden) under ours, so a share that starts or stops redraws ours
+    // even when the row itself isn't redrawn.
     const shBtn = tr.querySelector(".shc");
-    if (!shBtn || shBtn.classList.contains("off") || shBtn.classList.contains("wait")) return;
-    if (shBtn.dataset.plshdone) return;
-    shBtn.dataset.plshdone = "1";
-    const activePl = P.shareTunnels[name] || [];
-    const kiriLive = shBtn.classList.contains("live");
-    if (!kiriLive && !activePl.length) {
-      // Unshared: add subtle dropdown caret to indicate tunnel picker
-      shBtn.insertAdjacentHTML("beforeend", `<span class="pl-shcaret" aria-hidden="true">▾</span>`);
-      return;
-    }
-    // Shared via Kiri Share, plugin tunnel(s), or both: show tunnel name(s) + right-side picker for additional tunnels
+    const old = tr.querySelector(".shs");
+    const all = liveShares(name);
+    const hasPlugin = all.some((x) => x.way !== "kiri" && (isWayLive(x) || isWayWaiting(x)));
+    if (!shBtn || shBtn.classList.contains("off") || (shBtn.classList.contains("wait") && !hasPlugin)) { old?.remove(); if (shBtn) shBtn.hidden = false; return; }
+    const active = all.filter(isWayLive);
+    const open = PS.pop?.name === name;
+    const sig = JSON.stringify([all.map((x) => [x.way, x.url, x.state]), defaultWay(), shBtn.className, open && PS.pop.type]);
+    const waiting = !active.length && all.some(isWayWaiting);
+    const waitWord = all.some((x) => x.state === "stopping") ? "Disconnecting…" : "Sharing…";
+    if (old && old.dataset.sig === sig) return;
+    old?.remove();
     const wrap = document.createElement("span");
-    wrap.className = "pl-shwrap";
-    shBtn.replaceWith(wrap);
-    if (kiriLive) {
-      const w = shBtn.querySelector(".shw");
-      if (w) w.textContent = "Kiri Share";
-      wrap.append(shBtn);
+    wrap.className = `shs${waiting ? " wait" : active.length ? " live" : ""}${open ? " open" : ""}`;
+    let go;
+    if (waiting) {
+      go = `<button type="button" class="go" data-pllive="${plEsc(name)}" title="${plEsc(waitWord)}"><i class="sh-spin"></i>${waitWord}</button>`;
+    } else if (active.length) {
+      const ways = [...new Set(active.map((x) => x.way))];
+      go = `<button type="button" class="go" data-pllive="${plEsc(name)}" title="${plEsc(active.map((x) => x.url).filter(Boolean).join(", "))}"><span class="marks">${ways.map((w) => (w === "kiri" ? (typeof shSvg === "function" ? shSvg("globe") : ic("globe")) : tileMark(w, 14))).join("")}</span>${ways.length > 1 ? "" : `<span class="led"></span>`}<span class="w">Live</span>${active.length > 1 ? `<span class="n">×${active.length}</span>` : ""}</button>`;
+    } else {
+      // With more than one way to share, Share opens the choice (the default way already chosen in it)
+      // instead of starting. With Kiri Share alone it keeps Kiri's own action (share now, or publish
+      // the port first).
+      const attrs = shareWays().length > 1 ? `data-plpick="${plEsc(name)}" aria-haspopup="dialog" title="Choose how to share"`
+        : [...shBtn.attributes].filter((x) => x.name.startsWith("data-") || x.name === "title" || x.name === "aria-label").map((x) => `${x.name}="${plEsc(x.value)}"`).join(" ");
+      go = `<button type="button" class="go" ${attrs}>${ic("globe")}Share</button>`;
     }
-    for (const t of activePl) {
-      const p = P.byId[t.pluginId];
-      if (!p) continue;
-      const b = document.createElement("button");
-      b.className = "pl-shtag";
-      b.type = "button";
-      b.dataset.plshare = p.id;
-      b.dataset.plgo = `view:share:${p.id}`;
-      const shortHost = t.url ? t.url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : "";
-      const text = shortHost || (t.state === "starting" ? `${t.label}…` : t.label);
-      b.title = t.url
-        ? `${t.label}: ${t.url} (click to manage)`
-        : t.state === "starting"
-          ? `${t.label} starting...`
-          : `${t.label} active (click to manage)`;
-      b.innerHTML = `${plMark(p, 12)}<span>${plEsc(text)}</span>`;
-      wrap.append(b);
-    }
-    const add = document.createElement("button");
-    add.className = "pl-shadd";
-    add.type = "button";
-    add.dataset.sharec = name;
-    add.title = "Add or switch tunnel";
-    add.setAttribute("aria-label", `Add another tunnel for ${name}`);
-    add.innerHTML = `<span>+</span><span class="pl-shcaret" aria-hidden="true">▾</span>`;
-    wrap.append(add);
+    wrap.dataset.sig = sig;
+    wrap.innerHTML = `${go}<button type="button" class="pick${open && PS.pop.type === "pick" ? " on" : ""}" data-plpick="${plEsc(name)}" aria-label="${all.length ? "Share on another way" : "Choose how to share"}" title="${all.length ? "Share on another way" : "Choose how to share"}">${ic("caret")}</button>`;
+    shBtn.hidden = true;
+    shBtn.after(wrap);
   });
+}
+
+/* ---------- The share picker and the live popover (design: cloudflare-share-on-containers) ---------- */
+const PL_FAST_MS = 120000;
+const isWayLive = (x) => (x.way === "kiri" ? x.state === "live" : x.state === "live" && !!x.url);
+const isWayWaiting = (x) => x.state === "starting" || x.state === "stopping" || (x.way !== "kiri" && !x.url);
+const PS = { pop: null, pick: null, preview: {}, copied: "", started: {}, stopping: {}, pollT: 0, fastUntil: 0, waitStop: [] };
+// The window hears about plugins' shares only when it asks for the plugin list: every second for a
+// while after a share starts or stops (and while one is starting), every 10 s while one is live.
+function plPoll(kick = false) {
+  clearTimeout(PS.pollT);
+  if (kick) PS.fastUntil = Date.now() + PL_FAST_MS;
+  const all = Object.values(P.shareTunnels).flat();
+  const fast = Date.now() < PS.fastUntil && (kick || all.some((t) => t.state !== "live" || !t.url));
+  if (!fast && !all.length) return;
+  PS.pollT = setTimeout(() => { sendPlugin("list"); plPoll(); }, fast ? 1000 : 10000);
+}
+const bareHost = (u) => String(u || "").replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+// Every way to share: Kiri Share, then each enabled plugin's share places.
+function shareWays() {
+  const ways = [{ id: "kiri", name: "Kiri Share", short: "Kiri Share" }];
+  for (const p of enabled()) for (const s of p.places?.share || []) {
+    ways.push({ id: `${p.id}|${s.name}`, pid: p.id, sname: s.name, p, name: (p.places.share.length > 1 ? s.label : p.name) || s.label, short: s.label || p.name,
+      opts: (s.options || []).map((k) => (p.settings || []).find((f) => f.key === k)).filter((f) => f && f.type !== "secret") });
+  }
+  return ways;
+}
+const wayById = (id) => shareWays().find((w) => w.id === id);
+// A way's mark as a coloured tile, white on its colour (Kiri Share: the globe on blue).
+function tileMark(id, size = 16) {
+  const r = Math.max(3, Math.round(size * .26)), pad = Math.round(size * .18), inner = size - pad * 2;
+  const tile = (bg, svg) => `<span class="pmk" style="width:${size}px;height:${size}px;border-radius:${r}px;background:${bg}">${svg.replace("<svg", `<svg width="${inner}" height="${inner}"`)}</span>`;
+  if (id === "kiri") return tile("var(--blue)", `<svg viewBox="0 0 256 256"><path d="${PH.globe}"/></svg>`);
+  const w = wayById(id) || shareWays().find((x) => x.pid === id);
+  const m = w?.p?.mark || {};
+  const col = /^#[0-9a-f]{6}$/i.test(String(m.colour || "")) ? m.colour : "#5E6773";
+  const path = typeof m.svg === "string" && /^<path d="[MmLlHhVvCcSsQqTtAaZz0-9.,\-+eE ]+"\/>$/.test(m.svg) ? m.svg : "";
+  if (path) return tile(col, `<svg viewBox="${plEsc(m.vb || "0 0 24 24")}">${path}</svg>`);
+  return `<span class="pmk" style="width:${size}px;height:${size}px;border-radius:${r}px;background:${col};font:800 ${Math.round(size * .46)}px var(--ui-font)">${plEsc((m.letters || "P").slice(0, 2))}</span>`;
+}
+function defaultWay() {
+  try { const d = localStorage.getItem("kiri.share.default") || "kiri"; return d === "kiri" || wayById(d) ? d : "kiri"; } catch { return "kiri"; }
+}
+// Live shares of one container, Kiri Share's and the plugins', in one list.
+function liveShares(name) {
+  const out = [];
+  const k = typeof shFor === "function" ? shFor(name) : null;
+  if (k && (k.state === "live" || k.state === "stopping")) out.push({ way: "kiri", state: k.state, id: k.id, url: k.url || "", up: k.liveAt && typeof shFor2 === "function" ? shFor2(Date.now() - k.liveAt) : "", kiri: k, port: typeof shPortOf === "function" ? shPortOf(k.target) || "" : "" });
+  for (const t of P.shareTunnels[name] || []) {
+    const w = shareWays().find((x) => x.pid === t.pluginId);
+    out.push({ way: w ? w.id : t.pluginId, pid: t.pluginId, url: t.url || "", state: t.state, port: t.hostPort, up: "" });
+  }
+  return out;
+}
+const pubPorts = (c) => [...new Set((c?.Ports || []).filter((x) => x.PublicPort && x.Type === "tcp").map((x) => x.PublicPort))];
+const portInside = (c, hp) => (c?.Ports || []).find((x) => x.PublicPort === hp && x.Type === "tcp")?.PrivatePort || "";
+// A plugin way's options in the picker are its own settings that its share entry lists
+// (`options` in [adds] share, api/plugins.md §8); they start at the plugin's saved values.
+const optVal = (f) => f.value ?? f.default ?? f.choices?.[0] ?? "";
+const choiceLabel = (c) => { const x = String(c); return x.charAt(0).toUpperCase() + x.slice(1); };
+function wayVals(w) {
+  const fresh = () => Object.fromEntries((w?.opts || []).map((f) => [f.key, optVal(f)]));
+  if (!PS.pick) return fresh();
+  return PS.pick.vals[w.id] || (PS.pick.vals[w.id] = fresh());
+}
+const pvKeyFor = (name, w, vals) => `${name}|${w.id}|${JSON.stringify(vals)}|${PS.pick?.port || 0}`;
+const pvKey = (name, w) => pvKeyFor(name, w, wayVals(w));
+// The values to ask the plugin about: the current ones, and each other choice of its choice options.
+const pvAsks = (w) => { const v = wayVals(w); return [v, ...(w.opts || []).filter((f) => f.type === "choice" && (f.choices || []).length <= 4).flatMap((f) => f.choices.filter((c) => c !== v[f.key]).map((c) => ({ ...v, [f.key]: c })))]; };
+function optCtl(f, v, said = () => null) {
+  const k = plEsc(f.key);
+  if (f.type === "switch") return `<button type="button" class="sw" role="switch" aria-checked="${!!v}" aria-label="${plEsc(f.label)}" data-plopt="${k}" data-plval="${!v}"></button>`;
+  if (f.type === "choice" && (f.choices || []).length <= 4) return `<div class="seg">${f.choices.map((c) => { const no = said(c)?.ok === false; return `<button type="button" class="${c === v ? "on" : ""}" aria-pressed="${c === v}" data-plopt="${k}" data-plval="${plEsc(c)}"${no ? ` disabled title="${plEsc(said(c).note || "Not available")}"` : ""}>${plEsc(choiceLabel(c))}</button>`; }).join("")}</div>`;
+  if (f.type === "choice") return `<select class="field" data-ploptin="${k}" aria-label="${plEsc(f.label)}">${f.choices.map((c) => `<option value="${plEsc(c)}" ${c === v ? "selected" : ""}>${plEsc(choiceLabel(c))}</option>`).join("")}</select>`;
+  return `<input class="field" data-ploptin="${k}" value="${plEsc(v ?? "")}" spellcheck="false" autocomplete="off" aria-label="${plEsc(f.label)}">`;
+}
+
+// What the picker lists as shared: everything live, and a Kiri Share link that is still coming up.
+function pickShares(name) {
+  const out = liveShares(name);
+  if (out.some((x) => x.way === "kiri")) return out;
+  const k = typeof shFor === "function" ? shFor(name) : null;
+  if (sh.starting.has(name) || k) out.unshift({ way: "kiri", state: "starting", id: k?.id || "", url: "", up: "" });
+  return out;
+}
+// Kiri Share's own events don't pass through here: when its state for the open window's container
+// changes from what the window was last drawn with (PS.pop.ksig, set by openPop), it is drawn again.
+const kiriSig = (name) => { const k = typeof shFor === "function" ? shFor(name) : null; return `${sh.starting.has(name)}|${k?.id || ""}|${k?.state || ""}|${k?.url || ""}`; };
+function kiriChanged() {
+  if (!PS.pop) return;
+  const sig = kiriSig(PS.pop.name);
+  if (PS.pop.ksig === sig) return;
+  PS.pop.ksig = sig;
+  drawPop();
+}
+// Opens the picker or the live window on a container. Whatever an earlier window was waiting to
+// show itself (a Kiri Share link, instead of the "You're sharing" window) is no longer its to show.
+function openPop(type, name, anchor) {
+  sh.inPicker.clear();
+  PS.pop = { type, name, anchor, ksig: kiriSig(name) };
+}
+function openPicker(name, anchor) {
+  const prefix = `${name}|`;
+  for (const k of Object.keys(PS.preview)) if (k.startsWith(prefix)) delete PS.preview[k];
+  const c = ctrOf(name), ports = pubPorts(c);
+  const live = pickShares(name).map((x) => x.way);
+  const free = shareWays().filter((w) => !live.includes(w.id));
+  const def = defaultWay();
+  // With nothing shared yet the default way comes chosen; once something is live, sharing another way is the person's pick.
+  // The rows keep the order they open in (what's live first), so starting or stopping one never moves the others.
+  PS.pick = { way: live.length ? null : free.some((w) => w.id === def) ? def : (free[0]?.id || ""), port: ports[0] || 0, vals: {}, pw: false, code: "", portMenu: false, always: false, order: [...live, ...free.map((w) => w.id)] };
+  openPop("pick", name, anchor);
+  drawPop();
+  for (const x of free) if (x.pid) previewWay(name, x);
+}
+function previewWay(name, w) {
+  const c = ctrOf(name), target = c ? toTargetPayload("container", c) : { kind: "container", name };
+  for (const vals of pvAsks(w)) {
+    const key = pvKeyFor(name, w, vals);
+    if (PS.preview[key]) continue;
+    const entry = (PS.preview[key] = { loading: true });
+    const done = (r) => { if (PS.preview[key] !== entry) return; PS.preview[key] = { url: r?.url || "", note: r?.note || "", ok: r?.ok !== false }; settleWay(name, w); if (PS.pop?.type === "pick") drawPop(); };
+    callJob(w.pid, { kind: "share.preview", target, values: { ...vals, port: PS.pick?.port || 0 } }).then(done, () => done(null));
+  }
+}
+// A choice the plugin says can't be used yet (one needing a setting filled in first, say) gives way to one it can.
+function settleWay(name, w) {
+  if (!PS.pick) return;
+  const v = wayVals(w);
+  for (const f of w.opts || []) {
+    if (f.type !== "choice" || PS.preview[pvKeyFor(name, w, v)]?.ok !== false) continue;
+    const ok = (f.choices || []).find((c) => PS.preview[pvKeyFor(name, w, { ...v, [f.key]: c })]?.ok === true);
+    if (ok) { v[f.key] = ok; previewWay(name, w); }
+  }
+}
+function pickHTML(name) {
+  const c = ctrOf(name), p = PS.pick, ports = pubPorts(c), live = pickShares(name);
+  // A way that went live while the picker was open is no longer the choice.
+  if (live.some((x) => x.way === p.way)) p.way = null;
+  const liveOpt = (w, x) => {
+    const url = x.url ? (x.url.startsWith("http") ? x.url : `https://${x.url}`) : "";
+    const stopping = x.state === "stopping";
+    const starting = !stopping && (x.state === "starting" || (x.way !== "kiri" && !url));
+    const liveRow = !stopping && !starting;
+    // A Kiri Share link has no id to stop it by until Kiri Cloud has answered.
+    const stopBtn = x.way === "kiri" && !x.id ? "" : `<button type="button" class="ln red" data-plstop="${plEsc(w.id)}|${plEsc(name)}|${plEsc(x.id || "")}">${ic("stop")}Stop sharing</button>`;
+    const acts = stopping
+      ? `<span class="ln wait"><i class="sh-spin"></i>Disconnecting…</span>`
+      : starting
+        ? `<span class="ln wait"><i class="sh-spin"></i>Sharing…</span>${stopBtn}`
+        : `${url ? `<button type="button" class="ln" data-plcopy="${plEsc(url)}">${PS.copied === url ? ic("check") : ic("copy")}${PS.copied === url ? "Copied" : "Copy"}</button><button type="button" class="ln" ${x.pid ? `data-plopen="${plEsc(url)}" data-plowner="${plEsc(x.pid)}"` : `data-plshopen="${plEsc(x.id)}"`}>${ic("arrowupright")}Open</button>` : ""}${stopBtn}`;
+    return `<div class="opt live"><span class="rd">${liveRow ? `<span class="led"></span>` : ""}</span><div class="tx">
+      <div class="t">${tileMark(w.id, 16)}${plEsc(w.name)}${liveRow ? `<span class="tag">Live</span>` : ""}${x.up && liveRow ? `<span class="up">up ${plEsc(x.up)}</span>` : ""}</div>
+      ${url && !liveRow ? `<div class="a">${plEsc(bareHost(url))}</div>` : url ? `<button type="button" class="a lk" ${x.pid ? `data-plopen="${plEsc(url)}" data-plowner="${plEsc(x.pid)}"` : `data-plshopen="${plEsc(x.id)}"`} title="Open ${plEsc(url)}">${plEsc(bareHost(url))}</button>` : `<div class="d">Starting…</div>`}
+      <div class="acts">${acts}</div></div></div>`;
+  };
+  const opt = (w) => {
+    const on = p.way === w.id;
+    let addr, desc, extra;
+    if (w.id === "kiri") {
+      addr = `${name}-….runkiri.cloud`;
+      desc = "Free · on in a second · password if you want one";
+      if (p.pw && !p.code && typeof shGenPasscode === "function") p.code = shGenPasscode();
+      const lock = typeof shSvg === "function" ? shSvg("lock") : ic("lock");
+      extra = `<div class="optx"><div class="sh-pw sh-dlg-pw${p.pw ? " on" : ""}">
+        <label class="sh-pw-chk"><input type="checkbox" data-plpw${p.pw ? " checked" : ""}><span>${lock} Require password</span></label>
+        ${p.pw ? `<div class="sh-dlg-pwrow"><input class="field mono sh-pw-input" data-plcode type="text" dir="ltr" spellcheck="false" autocomplete="off" value="${plEsc(p.code)}" placeholder="Passcode or user:password" aria-label="Passcode or user:password"><button type="button" class="btn sm" data-plregen title="Generate new passcode" aria-label="Generate new passcode">${typeof shSvg === "function" ? shSvg("regen") : ic("arrowclockwise")}</button><button type="button" class="btn sm" data-plcopy="${plEsc(p.code)}" data-plcodecopy>${PS.copied === p.code && p.code ? "Copied" : "Copy"}</button></div>` : ""}</div>
+        <p class="pl-pwnote" aria-live="polite">${p.pw ? "Visitors will need this passcode to open the link." : "Anyone with the link can open it while Kiri is running."}</p></div>`;
+    } else {
+      const vals = wayVals(w), pv = PS.preview[pvKey(name, w)];
+      addr = pv?.url ? bareHost(pv.url) : "…";
+      desc = pv?.note || "";
+      // Only an address that is live is a link (in its live row); the one a share would get is plain text.
+      const all = { ...Object.fromEntries((w.p.settings || []).map((f) => [f.key, optVal(f)])), ...vals };
+      const rows = w.opts.filter((f) => settingVisible(f, all)).map((f) => `<div class="l"><span>${plEsc(f.label)}</span>${optCtl(f, vals[f.key], (c) => PS.preview[pvKeyFor(name, w, { ...vals, [f.key]: c })])}</div>`).join("");
+      extra = `<div class="optx kv">${rows}
+        <div class="l"><span>Address</span><div class="purl"><div class="a">${plEsc(addr)}</div>${desc ? `<div class="d${pv?.ok === false ? " warn" : ""}">${plEsc(desc)}</div>` : ""}</div></div></div>`;
+      if (on) { addr = ""; desc = ""; }
+    }
+    return `<div class="opt ${on ? "on" : ""}" data-plway="${plEsc(w.id)}"><span class="rd"></span><div class="tx"><div class="t">${tileMark(w.id, 16)}${plEsc(w.name)}</div>${addr ? `<div class="a">${plEsc(addr)}</div>` : ""}${desc ? `<div class="d">${plEsc(desc)}</div>` : ""}</div></div>${on ? extra : ""}`;
+  };
+  const ways = shareWays(), liveWays = ways.filter((w) => live.some((x) => x.way === w.id)), free = ways.filter((w) => !liveWays.includes(w));
+  const way = wayById(p.way);
+  // Each way stays on the line it opened on. The two headings show only while everything live sits
+  // above everything free; a way that starts lower down turns live where it is, with no headings.
+  const at = (w) => { const i = (p.order || []).indexOf(w.id); return i < 0 ? 1e6 : i; };
+  const inOrder = [...ways].sort((a, b) => at(a) - at(b)), isLive = (w) => liveWays.includes(w);
+  const split = liveWays.length && inOrder.every((w, i) => isLive(w) === i < liveWays.length);
+  const row = (w) => (isLive(w) ? liveOpt(w, live.find((x) => x.way === w.id)) : opt(w));
+  const rowsHTML = split
+    ? `<div class="sec">Live now</div>${inOrder.filter(isLive).map(row).join("")}${free.length ? `<div class="sec">Share another way</div>` : ""}${inOrder.filter((w) => !isLive(w)).map(row).join("")}`
+    : inOrder.map(row).join("");
+  return `<div class="ph2"><span class="t">Share ${plEsc(name)}</span>${ports.length ? `<span class="pdd"><button type="button" class="port dd${p.portMenu ? " on" : ""}" data-plportmenu aria-haspopup="listbox" aria-expanded="${p.portMenu}" title="Choose the port to share">port ${p.port}${ic("caret")}</button>${p.portMenu ? `<div class="pmenu" role="listbox">${ports.map((x) => `<button type="button" role="option" aria-selected="${x === p.port}" class="${x === p.port ? "on" : ""}" data-plportpick="${x}"><span class="ck">${x === p.port ? ic("check") : ""}</span><span class="mono">${x}</span>${portInside(c, x) ? `<span class="in">→ ${portInside(c, x)} in the container</span>` : ""}</button>`).join("")}${ports.length === 1 ? `<div class="pm-note">Publish more ports on the container to share them.</div>` : ""}</div>` : ""}</span>` : ""}</div>
+    <div class="pbody">${rowsHTML}</div>
+    <div class="pf">${way ? `<label data-plalways><span class="chk ${p.always ? "on" : ""}"></span>Share on ${plEsc(way.short)} by default</label>` : `<label style="cursor:default">${free.length ? "Choose another way to share it too" : "Everything is shared"}</label>`}
+      <button type="button" class="btn sm" data-plclose>Cancel</button><button type="button" class="btn sm primary" data-plsharego="${plEsc(name)}" ${way && !(way.pid && PS.preview[pvKey(name, way)]?.ok === false) ? "" : "disabled"}>Share</button></div>`;
+}
+function liveHTML(name) {
+  const live = liveShares(name);
+  const rows = live.map((s) => {
+    const w = wayById(s.way);
+    const url = s.url ? (s.url.startsWith("http") ? s.url : `https://${s.url}`) : "";
+    return `<div class="lv"><div class="h">${tileMark(s.way, 18)}${s.state === "stopping" ? `Disconnecting from ${plEsc(w?.short || "Kiri Share")}…<i class="sh-spin"></i>` : url ? `Live on ${plEsc(w?.short || "Kiri Share")}<span class="led"></span>` : `Sharing on ${plEsc(w?.short || "Kiri Share")}…<i class="sh-spin"></i>`}<span class="sp"></span>${s.up ? `<span class="up">up ${plEsc(s.up)}</span>` : ""}</div>
+      <div class="url"><span>${url ? plEsc(url) : "Starting…"}</span>${url ? `<button type="button" class="ib" data-plcopy="${plEsc(url)}" title="Copy">${PS.copied === url ? ic("check") : ic("copy")}</button><button type="button" class="ib" ${s.pid ? `data-plopen="${plEsc(url)}" data-plowner="${plEsc(s.pid)}"` : `data-plshopen="${plEsc(s.id)}"`} title="Open">${ic("arrowupright")}</button>` : ""}</div>
+      <dl class="kv">${s.port ? `<dt>Port</dt><dd>${plEsc(String(s.port))}</dd>` : ""}${(w?.opts || []).filter((f) => PS.started[`${name}|${w.id}`]?.[f.key] !== undefined && f.type !== "text").map((f) => { const v = PS.started[`${name}|${w.id}`][f.key]; return `<dt>${plEsc(f.label)}</dt><dd>${plEsc(f.type === "switch" ? (v ? "On" : "Off") : choiceLabel(v))}</dd>`; }).join("")}<dt>Who can open it</dt><dd>${s.kiri?.protected ? "People with the passcode" : "Anyone with the link"}</dd></dl>
+      <div class="btns"><button type="button" class="btn sm danger" data-plstop="${plEsc(s.way)}|${plEsc(name)}|${plEsc(s.id || "")}"${s.state === "stopping" ? " disabled" : ""}>${s.state === "stopping" ? `<i class="sh-spin"></i>Disconnecting…` : `${ic("stop")}Stop sharing`}</button><span class="sp"></span>${s.pid ? `<button type="button" class="btn sm" data-plgo="settings" data-plowner="${plEsc(s.pid)}">${ic("sliders")}${plEsc(w?.short || "")} settings</button>` : `<button type="button" class="btn sm" data-shmodal="${plEsc(s.id)}">More…</button>`}</div></div>`;
+  }).join("");
+  const more = shareWays().length > live.length;
+  return `${rows}${more ? `<div class="more2" style="border-top:1px solid var(--line)"><span style="flex:1">Share this port another way too</span><button type="button" class="btn sm" data-plpick="${plEsc(name)}">${ic("globe")}Share on…</button></div>` : ""}`;
+}
+function drawPop() {
+  let m = document.getElementById("plpop");
+  if (!PS.pop) { m?.remove(); return; }
+  if (!m) { m = document.createElement("div"); m.id = "plpop"; m.className = "plpop"; m.setAttribute("role", "dialog"); document.body.append(m); }
+  const pick = PS.pop.type === "pick";
+  m.style.width = pick ? "372px" : "350px";
+  const scrolled = m.querySelector(".pbody")?.scrollTop || 0;
+  // A redraw (a status refresh comes every second while a share starts) keeps what is being typed.
+  const act = document.activeElement, typing = act && m.contains(act) && act.matches("[data-plcode],[data-ploptin]") ? { sel: act.hasAttribute("data-plcode") ? "[data-plcode]" : `[data-ploptin="${CSS.escape(act.dataset.ploptin || "")}"]`, value: act.value, from: act.selectionStart, to: act.selectionEnd } : null;
+  m.innerHTML = pick ? pickHTML(PS.pop.name) : liveHTML(PS.pop.name);
+  if (typing) {
+    const el = m.querySelector(typing.sel);
+    if (el) { el.value = typing.value; el.focus({ preventScroll: true }); try { el.setSelectionRange(typing.from, typing.to); } catch {} }
+  }
+  const body = m.querySelector(".pbody");
+  const sel = pick ? `.shs .pick[data-plpick="${CSS.escape(PS.pop.name)}"]` : `[data-pllive="${CSS.escape(PS.pop.name)}"]`;
+  const a = document.querySelector(sel) || PS.pop.anchor;
+  document.querySelectorAll(".shs.open").forEach((x) => x.classList.remove("open"));
+  a?.closest?.(".shs")?.classList.add("open");
+  if (pick) a?.closest?.(".shs")?.querySelector(".pick")?.classList.add("on");
+  if (!a || !a.isConnected) { if (body) body.scrollTop = scrolled; return; }
+  const r = a.getBoundingClientRect();
+  // Sideways it hangs off the cell, not the button: the button moves when the cell's text changes.
+  const cell = (a.closest?.(".shs") || a).getBoundingClientRect();
+  // Where it opens is decided once: below the cell when it fits there (or there's more room below),
+  // else above it. Later redraws keep that place, so a way that opens up its options never makes it
+  // jump; what doesn't fit scrolls inside it. Resizing the window decides again.
+  if (PS.pop.dy === undefined) {
+    m.style.maxHeight = "";
+    const h = m.offsetHeight, below = innerHeight - r.bottom - 18, above = Math.max(0, r.top - 18);
+    PS.pop.dy = h <= below || below >= above ? r.bottom + 6 - r.top : -Math.min(h, above) - 6;
+    PS.pop.dx = r.left - 30 - cell.left;
+  }
+  const top = Math.max(8, r.top + PS.pop.dy);
+  m.style.top = `${top}px`;
+  // The picker never runs past the window, nor over its own cell when it sits above it. The live
+  // window has no scrolling part, so it keeps its own height.
+  m.style.maxHeight = pick ? `${Math.max(0, Math.min(PS.pop.dy < 0 ? r.top - 6 : Infinity, innerHeight - 12) - top)}px` : "";
+  m.style.left = `${Math.min(Math.max(8, cell.left + PS.pop.dx), innerWidth - m.offsetWidth - 8)}px`;
+  if (body) body.scrollTop = scrolled;
+}
+// Shares whose Stop was pressed, until each has ended. With other shares still live the window stays
+// open, since there may be more to stop; when the last one has gone, it closes.
+function checkStopped() {
+  const ended = PS.waitStop.filter((w) => !pickShares(w.name).some((x) => x.way === w.way));
+  if (!ended.length) return;
+  PS.waitStop = PS.waitStop.filter((w) => !ended.includes(w));
+  if (!PS.pop || !ended.some((w) => w.name === PS.pop.name)) return;
+  // The live window lists only what is live; the picker also a Kiri Share link still coming up.
+  if (!(PS.pop.type === "live" ? liveShares : pickShares)(PS.pop.name).length) return closePop();
+  // A plugin way that's free again says what address it would get.
+  if (PS.pop.type === "pick") for (const e of ended) { const w = wayById(e.way); if (w?.pid && e.name === PS.pop.name) previewWay(e.name, w); }
+  drawPop();
+}
+function closePop() { PS.waitStop = []; sh.inPicker.clear(); PS.pop = null; drawPop(); document.querySelectorAll(".shs .pick.on").forEach((b) => b.classList.remove("on")); document.querySelectorAll(".shs.open").forEach((b) => b.classList.remove("open")); }
+// fromPicker: the picker's own Share button asked, so the picker stays open to show the address.
+// Every other start (the cell, the container menu) closes whatever window is open.
+function startShare(name, wayId, vals, port, pw, fromPicker = false) {
+  fromPicker = fromPicker && PS.pop?.type === "pick" && PS.pop.name === name;
+  if (!fromPicker) closePop();
+  if (wayId === "kiri") {
+    const c = ctrOf(name);
+    const opts = pw || port ? { ...(pw ? { code: pw } : {}), ...(port ? { port } : {}) } : null;
+    if (c && typeof shPub === "function" && !shPub(c) && typeof shPublishThen === "function") { closePop(); if (opts) sh.pendingOpts.set(name, opts); return shPublishThen(c, name); }
+    // Signing in first has its own window; otherwise the picker stays and shows the link once it's live.
+    const stay = fromPicker && PS.pick && sh.account?.signedIn;
+    if (!stay) closePop();
+    if (typeof shShare === "function") shShare(name, opts);
+    if (stay) {
+      // The picker shows the link, so Kiri's own "You're sharing" window stays shut this once.
+      sh.inPicker.add(name);
+      PS.pick.way = null; PS.pick.always = false;
+      drawPop();
+    }
+    return;
+  }
+  const w = wayById(wayId);
+  if (!w) return closePop();
+  const arr = P.shareTunnels[name] || (P.shareTunnels[name] = []);
+  if (!arr.some((x) => x.pluginId === w.pid)) arr.push({ pluginId: w.pid, label: w.short, state: "starting", at: Date.now() });
+  // Shown in the live popover; with no values picked, the plugin goes by its own settings.
+  PS.started[`${name}|${w.id}`] = { ...Object.fromEntries((w.opts || []).map((f) => [f.key, optVal(f)])), ...(vals || {}) };
+  const c = ctrOf(name);
+  runAction(w.pid, `share:${w.sname}`, c ? toTargetPayload("container", c) : { kind: "container", name }, { ...(vals || {}), ...(port ? { port } : {}) }).then((ok) => {
+    if (ok) return;
+    // It never started: its row (the one put here ahead of the plugin's own, or the plugin's own
+    // "starting" one that has since replaced it) goes at once, not at the next refresh.
+    P.shareTunnels[name] = (P.shareTunnels[name] || []).filter((x) => !(x.pluginId === w.pid && !x.url));
+    plPoll(true);
+    render();
+    if (PS.pop) drawPop();
+  });
+  if (fromPicker && PS.pick) {
+    PS.pick.always = false;
+    // The way turns live on its own line; nothing else is chosen (or opened) until the person picks.
+    PS.pick.way = null;
+  }
+  plPoll(true);
+  render();
+  if (PS.pop) drawPop();
 }
 
 function renderShareProviders() {
@@ -991,6 +1428,10 @@ function decorateSettings() {
   const openTarget = hasPage ? (p.places.section?.pages?.[0]?.id ? `${p.id}:${p.places.section.pages[0].id}` : p.id) : "";
   const isPinned = P.pinned.has(p.id);
   const sitesText = p.sites?.length ? `Can reach ${p.sites.join(", ")}` : "No internet access";
+  const ctrs = (Array.isArray(p.containers) ? p.containers : []).map((n) => {
+    const c = (ui.pluginContainers || []).find((x) => (x.Names?.[0] || "").replace(/^\//, "") === n);
+    return `<br><span class="muted mono" data-plctr="${plEsc(n)}">${plEsc(n)}${c?.Status ? ` · ${plEsc(c.Status)}` : ""}</span>`;
+  }).join("");
   const related = P.catalog.filter((x) => x.id !== p.id).slice(0, 4);
 
   body.innerHTML = `<form class="pane plbody" data-plsettings="${plEsc(p.id)}">
@@ -1032,7 +1473,7 @@ function decorateSettings() {
 
       <aside class="pldside">
         <div><div class="k">Developer</div><div class="v">${plEsc(p.publisher || "local")}</div></div>
-        <div><div class="k">Safety &amp; runtime</div><div class="v">${runs}<br><span class="muted">${plEsc(sitesText)}</span></div></div>
+        <div><div class="k">Safety &amp; runtime</div><div class="v">${runs}<br><span class="muted">${plEsc(sitesText)}</span>${ctrs}</div></div>
         ${placeNames.length ? `<div><div class="k">Capabilities</div><div class="plchips">${placeNames.map((n) => `<span>${plEsc(n)}</span>`).join("")}</div></div>` : ""}
         <div><div class="k">Version</div><div class="v num">${plEsc(p.version || "0.1.0")}</div></div>
         <div>
@@ -1169,16 +1610,19 @@ function showPluginModal(pluginId, modal) {
   </div>`);
 }
 
+// Resolves true when the action ran, false when it didn't (it failed, and said so, or asked for input first).
 function runAction(pluginId, actionId, target, values) {
-  callJob(pluginId, { kind: "action", action: actionId, target: target || null, ...(values ? { values } : {}) }).then(
+  return callJob(pluginId, { kind: "action", action: actionId, target: target || null, ...(values ? { values } : {}) }).then(
     (res) => {
-      if (res?.modal) { showPluginModal(pluginId, res.modal); return; }
+      // It asked for something first: nothing has started yet.
+      if (res?.modal) { showPluginModal(pluginId, res.modal); return false; }
       if (res?.closeModal !== false && values) $("pldlg")?.remove();
       if (res?.toast) showNotice(pluginId, res.toast.text, res.toast.tone);
       if (res?.refresh) { invalidateCache(`page:${pluginId}:`); invalidateCache(`tab:${pluginId}:`); render(); }
       if (res?.open && !String(res.open).startsWith("url:")) navigate(res.open, pluginId);
+      return true;
     },
-    (err) => showNotice(pluginId, String(err?.message || err || "Action failed"), "bad")
+    (err) => { showNotice(pluginId, String(err?.message || err || "Action failed"), "bad"); return false; }
   );
 }
 
@@ -1247,34 +1691,114 @@ window.renderSettings = function () {
 };
 
 /* ---------- Delegated click, submit, and contextmenu handlers ---------- */
+document.addEventListener("change", (ev) => {
+  if (!ev.target.matches?.("#plpop [data-plpw]") || !PS.pick) return;
+  PS.pick.pw = ev.target.checked; drawPop();
+  if (PS.pick.pw) document.querySelector("#plpop [data-plcode]")?.select();
+});
+document.addEventListener("input", (ev) => { if (ev.target.matches?.("#plpop [data-plcode]") && PS.pick) PS.pick.code = ev.target.value; });
+// A plugin way's option changed in the picker: keep it, ask the plugin for the address again.
+function setOpt(key, raw) {
+  const w = wayById(PS.pick?.way), f = w?.opts?.find((x) => x.key === key);
+  if (!f) return;
+  wayVals(w)[key] = f.type === "switch" ? raw === true || raw === "true" : f.type === "number" ? Number(raw) || 0 : raw;
+  previewWay(PS.pop.name, w);
+  drawPop();
+}
+document.addEventListener("change", (ev) => { const el = ev.target.closest?.("#plpop [data-ploptin]"); if (el && PS.pick) setOpt(el.dataset.ploptin, el.value); });
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && ev.target.matches?.("#plpop [data-plcode]")) { ev.preventDefault(); document.querySelector("#plpop [data-plsharego]")?.click(); return; }
+  if (ev.key === "Escape" && PS.pick?.portMenu) { PS.pick.portMenu = false; drawPop(); return; }
+  if (ev.key === "Escape" && PS.pop) closePop();
+});
+addEventListener("resize", () => { if (PS.pop) { delete PS.pop.dy; drawPop(); } });
 document.addEventListener("click", (ev) => {
   const t = (s) => ev.target.closest?.(s);
   let el;
-  if ((el = t("[data-sharec]"))) {
-    const shareProviders = enabled().filter((p) => p.places?.share?.length);
-    if (shareProviders.length) {
-      ev.stopPropagation(); ev.preventDefault();
-      if (typeof closeMenu === "function") closeMenu();
-      const name = el.dataset.sharec;
-      const kiriActive = typeof shFor === "function" && !!shFor(name);
-      const activePl = P.shareTunnels[name] || [];
-      const items = [
-        [`${ic("globe", "kiriown")}Kiri Share<small>${kiriActive ? "Active" : "Public link"}</small>`, `data-plshkiri="${plEsc(name)}"`],
-        ...shareProviders.flatMap((p) => (p.places.share || []).map((s) => {
-          const active = activePl.find((x) => x.pluginId === p.id);
-          const hint = active
-            ? (active.url ? active.url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : active.state === "starting" ? "Starting..." : "Active")
-            : (p.publisher || "");
-          return [
-            `${plMark(p, 14)}${plEsc(s.label)}<small>${plEsc(hint)}</small>`,
-            `data-plshplug="${plEsc(p.id)}|${plEsc(s.name)}|${plEsc(name)}"`,
-          ];
-        })),
-      ];
-      showMenu0?.(el, items);
+  if ((el = t("[data-plmenushare]"))) {
+    ev.stopPropagation();
+    if (typeof closeMenu === "function") closeMenu();
+    // A plugin way's id has a "|" of its own: the container's name is the last part.
+    const parts = el.dataset.plmenushare.split("|"), name = parts.pop(), way = parts.join("|");
+    return startShare(name, way, null, 0, false);
+  }
+  if ((el = t("[data-plpick]"))) {
+    ev.stopPropagation(); ev.preventDefault();
+    if (typeof closeMenu === "function") closeMenu();
+    const name = el.dataset.plpick;
+    if (PS.pop?.type === "pick" && PS.pop.name === name && !el.closest("#plpop")) return closePop();
+    return openPicker(name, el);
+  }
+  if ((el = t("[data-pllive]"))) {
+    ev.stopPropagation(); ev.preventDefault();
+    const name = el.dataset.pllive;
+    if (PS.pop?.type === "live" && PS.pop.name === name) return closePop();
+    openPop("live", name, el);
+    return drawPop();
+  }
+  if (t("#plpop")) {
+    if ((el = t("[data-plway]"))) {
+      PS.pick.way = el.dataset.plway;
+      drawPop();
+      // The way just chosen shows its options: bring them into view if the window is short.
+      document.querySelector("#plpop .opt.on + *")?.scrollIntoView({ block: "nearest" });
+      document.querySelector("#plpop .opt.on")?.scrollIntoView({ block: "nearest" });
       return;
     }
+    if ((el = t("[data-plopt]"))) { ev.stopPropagation(); setOpt(el.dataset.plopt, el.dataset.plval); return; }
+
+    if ((el = t("[data-plregen]"))) { if (typeof shGenPasscode === "function") PS.pick.code = shGenPasscode(); return drawPop(); }
+    if ((el = t("[data-plportmenu]"))) { ev.stopPropagation(); PS.pick.portMenu = !PS.pick.portMenu; return drawPop(); }
+    if ((el = t("[data-plportpick]"))) {
+      PS.pick.port = Number(el.dataset.plportpick) || PS.pick.port; PS.pick.portMenu = false;
+      for (const w of shareWays()) if (w.pid) previewWay(PS.pop.name, w);
+      return drawPop();
+    }
+    if (PS.pick?.portMenu && !t(".pmenu")) { PS.pick.portMenu = false; drawPop(); }
+    if ((el = t("[data-plalways]"))) { ev.preventDefault(); PS.pick.always = !PS.pick.always; return drawPop(); }
+    if (t("[data-plclose]")) return closePop();
+    if ((el = t("[data-plsharego]"))) {
+      const p = PS.pick;
+      if (!p?.way || el.disabled) return;
+      // Already shared that way since the picker was last drawn: show that instead of starting again.
+      if (pickShares(el.dataset.plsharego).some((x) => x.way === p.way)) return drawPop();
+      if (p.always) { try { localStorage.setItem("kiri.share.default", p.way); } catch {} }
+      let code = "";
+      if (p.way === "kiri" && p.pw) {
+        code = typeof shValidCode === "function" ? shValidCode(p.code) : p.code;
+        if (!code) { document.querySelector("#plpop [data-plcode]")?.focus(); if (typeof toast === "function") toast("error", "Enter a passcode or user:password"); return; }
+      }
+      const w = wayById(p.way);
+      return startShare(el.dataset.plsharego, p.way, w?.pid ? { ...wayVals(w) } : null, p.port, code, true);
+    }
+    if ((el = t("[data-plcodecopy]"))) el.dataset.plcopy = PS.pick?.code || "";
+    if ((el = t("[data-plcopy]"))) { if (!el.dataset.plcopy) return; send("copy", { name: el.dataset.plcopy }); PS.copied = el.dataset.plcopy; drawPop(); setTimeout(() => { PS.copied = ""; if (PS.pop) drawPop(); }, 1400); return; }
+    if ((el = t("[data-plopen]"))) { if (el.dataset.plowner) sendPlugin("open", el.dataset.plowner, { url: el.dataset.plopen }); return; }
+    if ((el = t("[data-plshopen]"))) { send("shareopen", { id: el.dataset.plshopen }); return; }
+    if ((el = t("[data-plstop]"))) {
+      // way|name|id, and a plugin way's id has a "|" of its own: read name and id from the end.
+      const parts = el.dataset.plstop.split("|"), id = parts.pop(), name = parts.pop(), way = parts.join("|");
+      // The window stays open and the row says it is disconnecting until the share has ended.
+      if (!PS.waitStop.some((x) => x.name === name && x.way === way)) PS.waitStop.push({ name, way });
+      if (way === "kiri") { if (typeof shStop === "function") shStop(id); return drawPop(); }
+      const w = wayById(way);
+      if (w) {
+        const c = ctrOf(name);
+        PS.stopping[`${name}|${w.pid}`] = Date.now();
+        for (const x of P.shareTunnels[name] || []) if (x.pluginId === w.pid) x.state = "stopping";
+        runAction(w.pid, `stop:${name}`, c ? toTargetPayload("container", c) : { kind: "container", name }, null);
+        plPoll(true);
+        render();
+        drawPop();
+      }
+      return;
+    }
+    if (t("[data-shmodal]")) { closePop(); return; }
+    // A way's "settings" button: the window closes, and the click goes on to open them.
+    if (!t("[data-plgo]")) return;
+    closePop();
   }
+  if (PS.pop && !t(".shs .pick,[data-pllive]")) closePop();
   if ((el = t("[data-plshkiri]"))) {
     ev.stopPropagation();
     if (typeof closeMenu === "function") closeMenu();
@@ -1287,7 +1811,7 @@ document.addEventListener("click", (ev) => {
     const [pid, sname, cnameArg] = el.dataset.plshplug.split("|");
     const p = P.byId[pid];
     if (p) {
-      const label = (p.places?.share?.[0]?.label || p.name).replace(/\s+Tunnel$/i, "");
+      const label = p.places?.share?.[0]?.label || p.name;
       const arr = P.shareTunnels[cnameArg] || (P.shareTunnels[cnameArg] = []);
       if (!arr.some((x) => x.pluginId === pid)) arr.push({ pluginId: pid, label });
     }
@@ -1457,7 +1981,7 @@ document.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (typeof closeMenu === "function") closeMenu();
     showMenu0?.(el, [
-      ["Install from folder…", "data-plpick"],
+      ["Install from folder…", "data-plpickdir"],
       ["Create a plugin…", "data-plcreatehelp"],
       ["Developer docs ↗", 'data-plmore="https://developer.runkiri.com/plugins/"'],
     ]);
@@ -1471,12 +1995,19 @@ document.addEventListener("click", (ev) => {
       <div class="plbody" style="padding-bottom:0">
         <p class="pltext" style="margin:0">Scaffold a ready-to-build Rust WebAssembly plugin with one command:</p>
         <div class="pllog"><div>kiri plugin new my-plugin</div><div>cd my-plugin &amp;&amp; cargo build --target wasm32-unknown-unknown --release</div><div>cp target/wasm32-unknown-unknown/release/*.wasm plugin.wasm</div><div>kiri plugin install .</div></div>
-        <div class="plbtns"><button type="button" class="btn sm primary" data-plpick data-plclose>Install from folder…</button><button type="button" class="btn sm" data-plclose>Close</button></div>
+        <div class="plbtns"><button type="button" class="btn sm primary" data-plpickdir data-plclose>Install from folder…</button><button type="button" class="btn sm" data-plclose>Close</button></div>
       </div>
     </div>`);
     return;
   }
-  if ((el = t("[data-plpick]"))) { ev.stopPropagation(); return sendPlugin("pick", "", {}); }
+  // Its own name: "data-plpick" is the share picker's, whose handler comes first.
+  if ((el = t("[data-plpickdir]"))) {
+    ev.stopPropagation();
+    // The click stops here, so what it was in (the Add menu or the dialog) is closed by hand.
+    if (typeof closeMenu === "function") closeMenu();
+    $("pldlg")?.remove();
+    return sendPlugin("pick", "", {});
+  }
   if ((el = t("[data-plinstall]"))) {
     ev.stopPropagation();
     if (!el.dataset.plsha) return showNotice("kiri", "Missing plugin digest — reopen install prompt", "bad");
@@ -1630,12 +2161,20 @@ function syncShareTunnels() {
       const arr = next[target] || (next[target] = []);
       arr.push({
         pluginId: p.id,
-        label: (info?.label || p.places?.share?.[0]?.label || p.name).replace(/\s+Tunnel$/i, ""),
+        label: info?.label || p.places?.share?.[0]?.label || p.name,
         url: info?.url || "",
         state: info?.state || (info?.url ? "live" : "starting"),
         hostPort: info?.host_port || 0,
       });
     }
+  }
+  for (const [target, arr] of Object.entries(P.shareTunnels || {})) for (const t of arr) {
+    if (t.at && Date.now() - t.at < 60000 && !PS.stopping[`${target}|${t.pluginId}`] && !(next[target] || []).some((x) => x.pluginId === t.pluginId)) (next[target] || (next[target] = [])).push(t);
+  }
+  // A share stopped here says so until the plugin no longer lists it (or for two minutes).
+  for (const k of Object.keys(PS.stopping)) {
+    const i = k.lastIndexOf("|"), t = (next[k.slice(0, i)] || []).find((x) => x.pluginId === k.slice(i + 1));
+    if (t && Date.now() - PS.stopping[k] <= PL_FAST_MS) t.state = "stopping"; else delete PS.stopping[k];
   }
   P.shareTunnels = next;
 }
@@ -1646,7 +2185,11 @@ function onEvent(e) {
       P.list = Array.isArray(e.plugins) ? e.plugins : [];
       P.byId = Object.fromEntries(P.list.map((p) => [p.id, p]));
       P.setErrors = {};
+      if (typeof splitPluginCtrs === "function") splitPluginCtrs();
       syncShareTunnels();
+      plPoll();
+      checkStopped();
+      if (PS.pop) drawPop();
       renderStatusNotes();
       renderSidebar();
       if (P.page || ui.view === "settings" || P.list.length) render();

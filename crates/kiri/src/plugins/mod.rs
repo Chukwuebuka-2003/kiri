@@ -7,6 +7,7 @@ pub mod api;
 pub mod bundle;
 pub mod cli;
 pub mod manifest;
+pub mod share_cli;
 pub mod runtime;
 pub mod wasm;
 
@@ -474,6 +475,9 @@ impl Plugins {
                     keychain_delete(&id, k);
                 }
             }
+            // Its store (what it keeps between runs, such as the shares it must clean up)
+            // goes with its settings: kept on a safe upgrade, emptied on any other.
+            let store = if safe_upgrade { g.installed.get(&id).map(|prev| prev.store.clone()).unwrap_or_default() } else { Map::new() };
             let entry = Installed {
                 manifest: m,
                 dir: dest,
@@ -481,7 +485,7 @@ impl Plugins {
                 state: state.into(),
                 error: String::new(),
                 settings: merged,
-                store: Map::new(),
+                store,
                 counts: BTreeMap::new(),
                 status: None,
                 shares: BTreeMap::new(),
@@ -1692,6 +1696,9 @@ fn plugin_json(inst: &Installed, secrets: Option<&HashMap<String, String>>) -> V
         "settings": settings,
         "status": inst.status,
         "shares": inst.shares,
+        // The containers Kiri itself started for this plugin (never a name a
+        // container chose): the window lists them here, not under Containers.
+        "containers": runtime::plugin_container_names(&m.id),
         "digest": inst.digest,
         "pubkey": inst.pubkey,
         "signed": !inst.pubkey.is_empty(),
@@ -2297,6 +2304,11 @@ type = "url"
 
         // Verified install succeeds
         plugins.install_verified(&src_v1, Some(&sha_v1)).unwrap();
+        let store_get = |p: &Plugins| match p.handle_call("sec-upg", "store.get", &json!({ "key": "tunnels" })) {
+            CallReply::Result(v) => v["value"].clone(),
+            other => panic!("store.get: {other:?}"),
+        };
+        assert!(matches!(plugins.handle_call("sec-upg", "store.set", &json!({ "key": "tunnels", "value": ["web"] })), CallReply::Result(_)));
 
         // Boundary 4: oversized secret (>1800 bytes) is rejected
         let too_big = "x".repeat(1801);
@@ -2327,6 +2339,7 @@ type = "url"
             CallReply::Result(v) => assert_eq!(v["api_key"], "tok-super-secret", "safe upgrade must preserve secret"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert_eq!(store_get(&plugins), json!(["web"]), "safe upgrade must keep the plugin's store");
 
         // Escalating upgrade (adds a new outbound site) MUST wipe stored secrets
         let src_v3 = root.join("src-v3");
@@ -2343,6 +2356,8 @@ type = "url"
             CallReply::Result(v) => assert!(v["api_key"].is_null() || v["api_key"] == "", "escalating upgrade must wipe stored secret, got: {v}"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(store_get(&plugins).is_null(), "escalating upgrade must empty the store");
+        assert!(matches!(plugins.handle_call("sec-upg", "store.set", &json!({ "key": "tunnels", "value": ["web"] })), CallReply::Result(_)));
 
         // Publisher change MUST also wipe stored secrets
         plugins.set_settings("sec-upg", json!({ "api_key": "tok-second" }).as_object().unwrap()).unwrap();
@@ -2360,6 +2375,7 @@ type = "url"
             CallReply::Result(v) => assert!(v["api_key"].is_null() || v["api_key"] == "", "publisher change must wipe stored secret, got: {v}"),
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(store_get(&plugins).is_null(), "publisher change must empty the store");
 
         let _ = plugins.remove("sec-upg");
         let _ = fs::remove_dir_all(&root);

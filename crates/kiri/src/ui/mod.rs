@@ -587,6 +587,7 @@ fn handle_plugin_cmd(action: String, id: String, value: serde_json::Value) {
                                     && crate::plugins::manifest::url_host(url).is_some_and(|h| {
                                         p["sites"].as_array().is_some_and(|s| s.iter().any(|x| x == &h))
                                             || p["homepage"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|home| home == h)
+                                            || plugin_share_host(p, &id, &h)
                                     })
                             })
                         });
@@ -798,6 +799,21 @@ pub(crate) fn set_linux_autostart_at(config_dir: &std::path::Path, on: bool) -> 
             Err(e) => Err(e),
         }
     }
+}
+
+/// `host` is a public DNS host of one of share-capable plugin `p`'s own live
+/// shares. An address a plugin only previews is shown as text and never opened.
+fn plugin_share_host(p: &serde_json::Value, id: &str, host: &str) -> bool {
+    let adds_share = p["places"]["share"].as_array().is_some_and(|a| !a.is_empty());
+    if p["id"] != id || !adds_share || !crate::plugins::manifest::public_host(host) {
+        return false;
+    }
+    p["shares"].as_object().is_some_and(|m| {
+        m.values().any(|s| {
+            s["state"] == "live"
+                && s["url"].as_str().and_then(crate::plugins::manifest::url_host).is_some_and(|h| h == host)
+        })
+    })
 }
 
 fn quit_with(
@@ -2911,6 +2927,37 @@ mod tests {
         let events: Vec<serde_json::Value> = EMITTED.lock().unwrap().drain(..).map(|s| serde_json::from_str(&s).unwrap()).collect();
         assert_eq!(events.len(), 3);
         assert!(events.iter().all(|e| e["type"] == "updateerror"));
+    }
+
+    #[test]
+    fn a_plugin_may_open_its_own_share_addresses_only() {
+        let p = serde_json::json!({
+            "id": "example-share",
+            "places": { "share": [{ "name": "example", "label": "Example" }] },
+            "shares": {
+                "web": { "url": "https://web-8080.example.com", "state": "live" },
+                "boot": { "url": "https://boot-8080.example.com", "state": "starting" },
+                "loop": { "url": "https://127.0.0.1", "state": "live" },
+                "hex": { "url": "https://127.0x1", "state": "live" }
+            }
+        });
+        assert!(super::plugin_share_host(&p, "example-share", "web-8080.example.com"));
+        assert!(!super::plugin_share_host(&p, "example-share", "boot-8080.example.com"));
+        assert!(!super::plugin_share_host(&p, "example-share", "127.0.0.1"));
+        assert!(!super::plugin_share_host(&p, "example-share", "127.0x1"));
+        assert!(!super::plugin_share_host(&p, "example-share", "evil.example.net"));
+        // An address the plugin only previewed is never one it may open.
+        assert!(!super::plugin_share_host(&p, "example-share", "api-3000.example.com"));
+        // A plugin with no share way cannot open its share hosts.
+        let no_share = serde_json::json!({
+            "id": "reader",
+            "places": { "share": [] },
+            "shares": { "web": { "url": "https://reader.example.com", "state": "live" } }
+        });
+        assert!(!super::plugin_share_host(&no_share, "reader", "reader.example.com"));
+        // Another share plugin cannot reuse this plugin's live share.
+        let other = serde_json::json!({ "id": "other", "places": { "share": [{ "name": "o", "label": "O" }] } });
+        assert!(!super::plugin_share_host(&other, "other", "web-8080.example.com"));
     }
 
     #[test]

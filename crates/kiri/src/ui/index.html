@@ -5811,6 +5811,15 @@ function renderSettings() {
 }
 /* i18n */ void [tr("Blue"), tr("Purple"), tr("Orange"), tr("Teal"), tr("Pink"), tr("Green"), tr("Small"), tr("Medium"), tr("Large")];
 
+// The engine names each plugin's containers in its view (from its own record,
+// not a label a container could set); those leave Containers and its counts.
+// `fresh`: a new list from the engine; otherwise only take plugin ones out.
+function splitPluginCtrs(fresh) {
+  const mine = new Set((window.KIRI_PLUGINS?.state?.list || []).flatMap((p) => (Array.isArray(p.containers) ? p.containers : [])));
+  const isPl = (c) => mine.has((c.Names?.[0] || "").replace(/^\//, ""));
+  ui.pluginContainers = (ui.allContainers || []).filter(isPl);
+  ui.containers = (fresh ? ui.allContainers || [] : ui.containers || []).filter((c) => !isPl(c));
+}
 function show(view) {
   closeDetail();
   // Coming back to Images, every Run button is play again.
@@ -6107,7 +6116,7 @@ const CONTAINER_SORT = {
 // Containers' columns; Compose's list and a project's Services tab have the very same.
 // As in Images: every column takes a share of the width and drags to resize; Name (with its image under it) starts widest.
 const CTR_COLS = () => [[tr("Name"), "", "name", { share: 3 }], [tr("State"), "col-state", "state", { share: 1.2 }], [tr("Ports"), "", "ports", { share: 1.2 }],
-  ...(shareOn() ? [[tr("Share"), "col-share", undefined, { share: 1 }]] : []), [tr("Size"), "r", "size", { share: 1 }], [tr("Created"), "col-created", "created", { share: 1 }]];
+  ...(shareOn() ? [[tr("Share"), "col-share", undefined, { share: 1, min: 150 }]] : []), [tr("Size"), "r", "size", { share: 1 }], [tr("Created"), "col-created", "created", { share: 1 }]];
 function renderContainers() {
   // A Compose project's containers are in Compose only; the list says how many, with a link there.
   const items = sortBy(listed("containers"), "containers", CONTAINER_SORT), inCmp = kept("compose").length;
@@ -10104,7 +10113,8 @@ window.kiri = {
         // docker build's BuildKit workers (buildx names them buildx_buildkit_<builder>N) are
         // the build machinery, not containers anyone ran: neither is listed. Nor is the
         // rest of the builder (its image, its cache volume) in Images and Volumes.
-        ui.containers = (e.containers || []).filter((c) => !c.Labels?.["io.kiri.probe"] && !isBuildWorker(c)); oomCheck(); starCheck(); ui.builderImage = (e.images || []).find(isBuilderImage) || null; ui.builderVolume = (e.volumes || []).find(isBuilderVolume) || null;
+        // A plugin's own container is the plugin, not one of yours: it shows under the plugin in Settings › Plugins.
+        ui.allContainers = (e.containers || []).filter((c) => !c.Labels?.["io.kiri.probe"] && !isBuildWorker(c)); splitPluginCtrs(true); oomCheck(); starCheck(); ui.builderImage = (e.images || []).find(isBuilderImage) || null; ui.builderVolume = (e.volumes || []).find(isBuilderVolume) || null;
         ui.images = (e.images || []).filter((i) => !isBuilderImage(i)); ui.volumes = (e.volumes || []).filter((v) => !isBuilderVolume(v)); ui.networks = e.networks || [];
         if (!kept("volumes").length) { ui.volSizes = {}; ui.volSizesKey = ""; ui.volSizesAt = 0; ui.volSizesInFlight = 0; ui.volSizesLoading = false; }
         else if (ui.view === "volumes") requestVolumeSizes();
@@ -11692,7 +11702,7 @@ requestAnimationFrame(() => requestAnimationFrame(() => document.body.classList.
    {type:"share", id, ...}. */
 const SH_FAILED_MS = 3000;
 const SH_TICK = 4000, SH_BARS = 30;
-const sh = { traffic: new Map(), cliWave: new Map(), account: null, usage: null, login: null, pending: null, starting: new Set(), reveal: new Set(), shook: new Set(), items: new Map(), served: { requests: 0, in: 0, out: 0 }, wave: new Array(SH_BARS).fill(0), timer: 0,
+const sh = { traffic: new Map(), cliWave: new Map(), account: null, usage: null, login: null, pending: null, starting: new Set(), reveal: new Set(), inPicker: new Set(), shook: new Set(), items: new Map(), served: { requests: 0, in: 0, out: 0 }, wave: new Array(SH_BARS).fill(0), timer: 0,
   cur: { in: 0, out: 0 }, rate: { in: 0, out: 0 }, peak: 0, hot: false,
   remote: null, remoteOff: false, poll: 0, stopping: new Set(), cap: null,
   pass: new Map(), kept: new Map(), pwpop: null, startingPass: new Map(), pendingOpts: new Map(), pendingLock: new Map() };
@@ -12281,7 +12291,10 @@ function shEvent(e) {
     // The one just shared says so when its link is ready, or why it couldn't be.
     if (sh.reveal.has(it.source) && (e.state === "live" || e.state === "ended")) {
       sh.reveal.delete(it.source);
-      if (e.state === "live") shModal(e.id);
+      // Started from the share picker, which is still open on it and shows the link itself: no window
+      // over it. (The picker empties sh.inPicker when it closes or moves to another container.)
+      const quiet = sh.inPicker.delete(it.source);
+      if (e.state === "live") { if (!quiet) shModal(e.id); }
       else if (e.error && SH_CAP.test(it.reason || "")) shCapStart(it);
       else if (e.error) toast("error", tr("Couldn't share {name}: {reason}", { name: it.source, reason: it.reason || tr("the link didn't open") }));
     }
@@ -12949,11 +12962,13 @@ function shStatusItem() {
   return `<button class="item sh-sb${n ? " on" : ""}${only}${$("sh-modal") ? " open" : ""}" data-shstatus title="${n ? esc(ext ? shSplit() : tr("{n} shared", { n })) : tr("Share")}">${n ? `${shGlobes()}<span>${text}</span>` : shSvg("globe")}</button><span class="sep">·</span>`;
 }
 
-function shSendShare(source, name, code) {
+function shSendShare(source, name, code, port) {
   let val = name || "";
-  if (code) {
+  // port: one the container publishes, chosen in the Share picker (its first when absent).
+  if (code || port) {
     const payload = { name: val };
-    payload["auth"] = code;
+    if (code) payload["auth"] = code;
+    if (port) payload["port"] = port;
     val = payload;
   }
   send("share", { name: source, value: val });
@@ -12968,7 +12983,7 @@ function shStart(name, opts = {}) {
   const code = shValidCode(opts.code);
   sh.starting.add(name); sh.reveal.add(name);
   if (code) sh.startingPass.set(name, code); else sh.startingPass.delete(name);
-  shSendShare(name, sub, code);
+  shSendShare(name, sub, code, opts.port);
   if (ui.view === "containers" || ui.view === "compose") render();
 }
 

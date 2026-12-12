@@ -52,6 +52,23 @@ pub fn is_plugin_container(name: &str) -> bool {
     plugin_containers().lock().ok().is_some_and(|s| s.contains(clean))
 }
 
+/// The running containers Kiri started for plugin `id` (`kiri-plugin-<id>-<n>`),
+/// from the daemon's own record, so a container can't hide itself by its name.
+pub fn plugin_container_names(id: &str) -> Vec<String> {
+    let prefix = format!("kiri-plugin-{id}-");
+    let mut names: Vec<String> = plugin_containers()
+        .lock()
+        .map(|s| {
+            s.iter()
+                .filter(|n| n.strip_prefix(&prefix).is_some_and(|seq| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit())))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 fn register_plugin_container(name: &str) {
     if let Ok(mut s) = plugin_containers().lock() {
         s.insert(name.to_owned());
@@ -182,12 +199,67 @@ fn spawn_docker_run(manifest: &Manifest, cname: &str, image: &str, run: &Run) ->
     cmd.spawn()
 }
 
+/// The engine starts container plugins with its own docker CLI and a private,
+/// empty client config, never the launching shell's PATH or `~/.docker`:
+/// opened from the Dock or by launchd, PATH is `/usr/bin:/bin:/usr/sbin:/sbin`,
+/// and the user's config can name a credential helper that isn't on it. A
+/// plugin build also has no business with the user's registry credentials.
 #[cfg(unix)]
 fn docker_command() -> Result<Command, String> {
     let sock = crate::client::socket().map_err(|e| format!("kiri socket unavailable: {e}"))?;
-    let mut cmd = Command::new("docker");
+    let exe = std::env::current_exe().ok().map(|e| e.canonicalize().unwrap_or(e));
+    let cli = plugin_docker_cli(exe.as_deref(), crate::client::docker_cli)
+        .ok_or_else(|| "no docker CLI: Kiri's bundled one is missing and none is on PATH".to_owned())?;
+    let state = crate::daemon::state_dir().map_err(|e| format!("no state folder for plugin builds: {e}"))?;
+    let config = plugin_docker_config(&state.join("plugins"), &cli).map_err(|e| format!("plugin docker config: {e}"))?;
+    let mut cmd = Command::new(&cli);
     cmd.env("DOCKER_HOST", format!("unix://{}", sock.display()));
+    cmd.env("DOCKER_CONFIG", config);
+    cmd.env_remove("DOCKER_CONTEXT");
     Ok(cmd)
+}
+
+/// Kiri's own docker CLI beside the running binary (Kiri.app's Resources/bin,
+/// `libexec/kiri/bin`, or the same folder), else `fallback` (PATH, then Kiri Lite's).
+#[cfg(unix)]
+pub(crate) fn plugin_docker_cli(exe: Option<&Path>, fallback: impl FnOnce() -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    let bundled = exe.and_then(Path::parent).and_then(|dir| {
+        [dir.join("../Resources/bin/docker"), dir.join("../libexec/kiri/bin/docker"), dir.join("docker")]
+            .into_iter()
+            .find(|d| crate::tools::is_usable_docker_cli(d))
+    });
+    bundled.or_else(fallback)
+}
+
+/// `<plugins>/docker-config`, owner-only, holding a `config.json` with no
+/// credential store and the CLI's own `cli-plugins` folder (buildx) when it has one.
+#[cfg(unix)]
+pub(crate) fn plugin_docker_config(plugins_state: &Path, cli: &Path) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let dir = plugins_state.join("docker-config");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::other(format!("{} is not a folder", dir.display())));
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let extra: Vec<String> = cli
+        .parent()
+        .map(|d| d.join("cli-plugins"))
+        .filter(|d| d.is_dir())
+        .map(|d| d.display().to_string())
+        .into_iter()
+        .collect();
+    let body = json!({ "cliPluginsExtraDirs": extra }).to_string();
+    let path = dir.join("config.json");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
+        let tmp = dir.join(format!(".config.json.{}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(dir)
 }
 
 #[cfg(not(unix))]
@@ -846,6 +918,72 @@ fn resolve_checked_ips(host: &str, allow_private: bool) -> Result<Vec<std::net::
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    /// Only containers Kiri registered for that exact plugin id count, so a
+    /// user container named like one, or another plugin's, never hides.
+    #[test]
+    fn plugin_container_names_come_from_kiris_own_record() {
+        let id = format!("pcn{}", std::process::id());
+        register_plugin_container(&format!("kiri-plugin-{id}-7"));
+        register_plugin_container(&format!("kiri-plugin-{id}-extra-3"));
+        register_plugin_container(&format!("kiri-plugin-{id}-"));
+        assert_eq!(plugin_container_names(&id), vec![format!("kiri-plugin-{id}-7")]);
+        assert_eq!(plugin_container_names(&format!("{id}-extra")), vec![format!("kiri-plugin-{id}-extra-3")]);
+        assert!(plugin_container_names("someone-else").iter().all(|n| !n.contains(&id)));
+        unregister_plugin_container(&format!("kiri-plugin-{id}-7"));
+        assert!(plugin_container_names(&id).is_empty());
+        unregister_plugin_container(&format!("kiri-plugin-{id}-extra-3"));
+        unregister_plugin_container(&format!("kiri-plugin-{id}-"));
+    }
+
+    /// Opened from the Dock, PATH has no docker: plugins use the CLI bundled
+    /// beside Kiri, and a private config with no credential helper.
+    #[cfg(unix)]
+    #[test]
+    fn plugin_docker_cli_prefers_the_bundled_one_and_config_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("kiri-plugin-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let macos = root.join("Kiri.app/Contents/MacOS");
+        let bin = root.join("Kiri.app/Contents/Resources/bin");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(bin.join("cli-plugins")).unwrap();
+        let exe = macos.join("kiri");
+        std::fs::write(&exe, "").unwrap();
+        let docker = bin.join("docker");
+        std::fs::write(&docker, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let found = plugin_docker_cli(Some(&exe), || Some("/elsewhere/docker".into())).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), docker.canonicalize().unwrap());
+        // No bundled CLI (a bare binary): the fallback, then nothing.
+        let lone = root.join("lone/kiri");
+        assert_eq!(plugin_docker_cli(Some(&lone), || Some("/elsewhere/docker".into())), Some("/elsewhere/docker".into()));
+        assert_eq!(plugin_docker_cli(Some(&lone), || None), None);
+        // A non-executable file beside Kiri isn't a CLI.
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(plugin_docker_cli(Some(&exe), || None), None);
+
+        let state = root.join("state/plugins");
+        let dir = plugin_docker_config(&state, &docker).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert!(cfg.get("credsStore").is_none() && cfg.get("credHelpers").is_none() && cfg.get("auths").is_none(), "{cfg}");
+        assert_eq!(cfg["cliPluginsExtraDirs"][0].as_str().unwrap(), bin.join("cli-plugins").display().to_string());
+        assert_eq!(std::fs::metadata(dir.join("config.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        // A config someone else left there is replaced; a loose folder mode is tightened.
+        std::fs::write(dir.join("config.json"), r#"{"credsStore":"evil"}"#).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let dir2 = plugin_docker_config(&state, &docker).unwrap();
+        assert!(!std::fs::read_to_string(dir2.join("config.json")).unwrap().contains("credsStore"));
+        assert_eq!(std::fs::metadata(&dir2).unwrap().permissions().mode() & 0o777, 0o700);
+        // A symlink in place of the folder is refused.
+        let state2 = root.join("state2/plugins");
+        std::fs::create_dir_all(&state2).unwrap();
+        std::os::unix::fs::symlink(&root, state2.join("docker-config")).unwrap();
+        assert!(plugin_docker_config(&state2, &docker).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn ssrf_ip_filter_blocks_loopback_metadata_nat64_6to4_teredo_and_static_lan() {

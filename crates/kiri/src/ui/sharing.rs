@@ -140,21 +140,27 @@ fn parse_open_value(v: &Value) -> (String, Option<String>) {
 /// string or `{"name": ..., "auth": ...}`).
 pub fn open_cmd(target: String, value: &Value) {
     let (name, auth) = parse_open_value(value);
-    open(target, name, auth);
+    open(target, name, auth, open_port(value));
 }
 
-/// Opens a link to `target` (a port, `host:port` or a container name),
-/// optionally asking for `name` as the first label of its hostname and `auth`
-/// for HTTP Basic Auth enforcement.
-pub fn open(target: String, name: String, auth: Option<String>) {
+/// The host port to share a container on, from `{"port": 18091}`: one it
+/// publishes, chosen in the Share picker. None: its first.
+fn open_port(v: &Value) -> Option<u16> {
+    v.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0)
+}
+
+/// Opens a link to `target` (a port, `host:port` or a container name, on
+/// `port` when it publishes more than one), optionally asking for `name` as
+/// the first label of its hostname and `auth` for HTTP Basic Auth enforcement.
+pub fn open(target: String, name: String, auth: Option<String>, port: Option<u16>) {
     let source = target.trim().to_owned();
-    start(source.clone(), name, auth, move || resolve(&source).map(|t| (t, None)));
+    start(source.clone(), name, auth, move || resolve(&source, port).map(|t| (t, None)));
 }
 
 /// A port, `host:port` or a container name, the container looked up
 /// through this window's client of the engine.
-fn resolve(arg: &str) -> std::io::Result<share::Target> {
-    share::resolve_via(arg, |name| {
+fn resolve(arg: &str, port: Option<u16>) -> std::io::Result<share::Target> {
+    share::resolve_port_via(arg, port, |name| {
         if !crate::client::alive() {
             return Err(std::io::Error::other(format!("`{name}` isn't a port, and Kiri isn't running to look up a container by that name")));
         }
@@ -826,5 +832,14 @@ mod tests {
         assert_eq!(encoded["id"], 9);
         assert_eq!(encoded["protected"], true);
         assert!(encoded.get("auth").is_none());
+    }
+
+    #[test]
+    fn open_port_accepts_only_valid_ports() {
+        assert_eq!(open_port(&json!({"port": 8080})), Some(8080));
+        assert_eq!(open_port(&json!({"port": 0})), None);
+        assert_eq!(open_port(&json!({"port": 70000})), None);
+        assert_eq!(open_port(&json!({"port": "8080"})), None);
+        assert_eq!(open_port(&json!({})), None);
     }
 }

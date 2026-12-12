@@ -95,7 +95,8 @@ pub struct Command {
 }
 
 /// A way to share (`[adds] share`), with optional supported protocols
-/// (e.g. `["http"]`) and setting keys to draw inline in the Share picker.
+/// (e.g. `["http"]`), setting keys to draw inline in the Share picker, and a
+/// short `flag` for `kiri share` (`flag = "ex"` gives `kiri share web --ex`).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ShareChoice {
@@ -105,6 +106,21 @@ pub struct ShareChoice {
     pub protocols: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub flag: String,
+}
+
+/// Names a share's `flag` can't take: `kiri share`'s own options, plus `port`
+/// (which Kiri sets itself in a share's values).
+pub const SHARE_FLAGS_TAKEN: &[&str] = &["name", "auth", "no-reserve", "json", "help", "h", "port"];
+
+/// A `kiri share` flag a plugin may use: a-z, 0-9 and "-", starting with a
+/// letter, at most 16 long, and not one of Kiri's own.
+pub fn valid_share_flag(s: &str) -> bool {
+    (1..=16).contains(&s.len())
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !SHARE_FLAGS_TAKEN.contains(&s)
 }
 
 /// Optional `[account]` block so Kiri renders a native Connect / status card.
@@ -438,6 +454,39 @@ pub fn valid_site(s: &str) -> bool {
         && !matches!(*labels.last().unwrap_or(&""), "localhost" | "local" | "internal")
 }
 
+/// A public DNS host name: at least two lowercase a-z/0-9/"-" labels with no
+/// leading or trailing "-", a last label of at least two a-z letters or an
+/// `xn--` IDN top level, no `localhost`, `localhost4` or `localhost6` label,
+/// and not `.localdomain`, `.localhost`, `.local`, `.internal`, `.lan`,
+/// `.home`, `.corp`, `home.arpa` or `.home.arpa`.
+pub fn public_host(s: &str) -> bool {
+    let labels: Vec<&str> = s.split('.').collect();
+    if s.len() > 253 || labels.len() < 2 {
+        return false;
+    }
+    let valid_label = |l: &&str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && !matches!(*l, "localhost" | "localhost4" | "localhost6")
+    };
+    if !labels.iter().all(valid_label) {
+        return false;
+    }
+    let Some(&tld) = labels.last() else {
+        return false;
+    };
+    let valid_tld = (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_lowercase()))
+        || tld
+            .strip_prefix("xn--")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    valid_tld
+        && !matches!(tld, "localdomain" | "localhost" | "local" | "internal" | "lan" | "home" | "corp")
+        && s != "home.arpa"
+        && !s.ends_with(".home.arpa")
+}
+
 /// Checks if `host` matches an allowlisted site entry (exact match or `*.domain.tld`).
 pub fn site_matches(pattern: &str, host: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
@@ -721,6 +770,17 @@ pub fn parse(text: &str, icon: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Manif
     p.places("action", &a.actions, 16);
     let share_named: Vec<Named> = a.share.iter().map(|s| Named { name: s.name.clone(), label: s.label.clone() }).collect();
     p.named("share", &share_named);
+    for s in &a.share {
+        if !s.flag.is_empty() && !valid_share_flag(&s.flag) {
+            p.add(format!(
+                "share \"{}\" flag \"{}\": use 1 to 16 of a-z, 0-9 and \"-\", starting with a letter, and not a reserved name (kiri share's own flags, and port, which Kiri sets in a share's values: {})",
+                s.name,
+                s.flag,
+                SHARE_FLAGS_TAKEN.join(", ")
+            ));
+        }
+    }
+    p.unique("share flag", a.share.iter().filter(|s| !s.flag.is_empty()).map(|s| s.flag.as_str()));
     p.named("deploy", &a.deploy);
     p.named("scan", &a.scan);
     if a.sandbox.len() > 4 {
@@ -1276,6 +1336,94 @@ description = "Demo plugin"
         assert!(matches!(m.gate_with_settings("container.http", &json!({}), &empty), Gate::Refused(_)));
         assert!(matches!(m.gate_with_settings("containers.act", &json!({}), &empty), Gate::Refused(_)));
         assert_eq!(m.gate_with_settings("unknown.op", &json!({}), &empty), Gate::Unknown);
+    }
+
+    #[test]
+    fn a_way_to_share_may_give_kiri_share_a_flag() {
+        let src = |ways: &str| {
+            format!(
+                r#"
+name = "example-share"
+title = "Example Share"
+version = "0.1.0"
+publisher = "example"
+api = "1"
+[run]
+wasm = "plugin.wasm"
+[adds]
+share = [{ways}]
+[needs]
+containers = "connect"
+"#
+            )
+        };
+        let m = parse(&src(r#"{ name = "example", label = "Example", flag = "ex" }"#), &|_| None).expect("a way with a flag");
+        assert_eq!(m.adds.share[0].flag, "ex");
+        assert!(parse(&src(r#"{ name = "example", label = "Example" }"#), &|_| None).is_ok(), "a flag is optional");
+        // Short, lowercase, and never one of kiri share's own.
+        for bad in ["json", "auth", "port", "Ex", "-ex", "e x", "9ex", "a-very-long-flag-name"] {
+            assert!(parse(&src(&format!(r#"{{ name = "example", label = "Example", flag = {bad:?} }}"#)), &|_| None).is_err(), "flag {bad:?}");
+        }
+        let port_err = parse(&src(r#"{ name = "example", label = "Example", flag = "port" }"#), &|_| None).unwrap_err();
+        assert!(port_err.contains("reserved") && port_err.contains("share's values"), "unexpected error: {port_err:?}");
+        let two = r#"{ name = "one", label = "One", flag = "ex" }, { name = "two", label = "Two", flag = "ex" }"#;
+        assert!(parse(&src(two), &|_| None).is_err(), "two ways, one flag");
+    }
+
+    #[test]
+    fn public_host_allows_only_public_dns_names() {
+        for ok in [
+            "example.com",
+            "a-b.example.co.uk",
+            "web-8080.example.com",
+            "web-8080.example.org",
+            "a.b.co",
+            "xn--bcher-kva.example",
+            "site.xn--p1ai",
+            "foo.xn--p1ai",
+            "myhome.arpa",
+        ] {
+            assert!(public_host(ok), "expected public host {ok:?}");
+        }
+        for bad in [
+            "",
+            "intranet",
+            "localhost",
+            "app.localhost",
+            "localhost.example.com",
+            "localhost4.example.com",
+            "localhost6.example.com",
+            "localhost.localdomain",
+            "localhost4.localdomain4",
+            "foo.localdomain",
+            "box.local",
+            "svc.internal",
+            "router.lan",
+            "nas.home",
+            "intranet.corp",
+            "home.arpa",
+            "router.home.arpa",
+            "127.0.0.1",
+            "127.1",
+            "127.0x1",
+            "0x7f.0x1",
+            "169.254.169.0xfe",
+            "0177.0.0.0x1",
+            "1.2.3.0x",
+            "169.254.169.254",
+            "::1",
+            "[::1]",
+            "example.com.",
+            "a.b",
+            "foo.xn--",
+            "*.example.com",
+            "..com",
+            "-a.example.com",
+            "a-.example.com",
+            "Web.Example.com",
+        ] {
+            assert!(!public_host(bad), "expected rejected host {bad:?}");
+        }
     }
 
     #[test]

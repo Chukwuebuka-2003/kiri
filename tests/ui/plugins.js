@@ -160,6 +160,25 @@ check(plSent.some((s) => s.cmd === "plugin" && s.action === "set" && s.id === "k
 check(!document.querySelector('aside [data-plview="plugins"]'), "Plugins manager should be in Settings, not sidebar");
 document.querySelector('[data-plset="__manager__"]')?.click();
 check(document.querySelector(".settings-body .plmgr")?.textContent.includes("Your plugins"), "Plugins manager did not show Your plugins section");
+// Add > "Install from folder…" asks the app for a folder (the share picker's handler must not take the click).
+const picksBefore = plSent.filter((m) => m.cmd === "plugin" && m.action === "pick").length;
+document.querySelector("[data-pladdmenu]")?.click();
+const fromFolder = [...document.querySelectorAll(".menu button")].find((b) => b.textContent.includes("Install from folder"));
+check(!!fromFolder, "Add menu should offer Install from folder");
+fromFolder?.click();
+check(plSent.filter((m) => m.cmd === "plugin" && m.action === "pick").length === picksBefore + 1, "Install from folder should ask the app for a folder");
+check(!document.querySelector(".plpop"), "Install from folder must not open the share picker");
+check(!document.querySelector(".menu button"), "the Add menu should close after Install from folder");
+// The same button in the "Add a plugin" dialog.
+document.querySelector("[data-pladdmenu]")?.click();
+document.querySelector(".menu [data-plcreatehelp]")?.click();
+const dlgPick = document.querySelector("#pldlg [data-plpickdir]");
+check(!!dlgPick, "the Create a plugin dialog should offer Install from folder");
+dlgPick?.click();
+check(plSent.filter((m) => m.cmd === "plugin" && m.action === "pick").length === picksBefore + 2, "the dialog's Install from folder should ask the app for a folder");
+check(!document.querySelector("#pldlg"), "the dialog should close after Install from folder");
+document.querySelector("#pldlg")?.remove();
+if (typeof closeMenu === "function") closeMenu();
 document.querySelector('[data-plfilter="activity"]')?.click();
 await tick();
 check(document.querySelector(".settings-body .pllog")?.textContent.includes("kafka-ui"), "Plugins activity log missing");
