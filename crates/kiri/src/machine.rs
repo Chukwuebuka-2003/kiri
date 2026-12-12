@@ -1,7 +1,9 @@
 //! `kiri machine`: long-lived Linux machines, as OrbStack has. A machine is
 //! a container that keeps running, from a distro image, with the host user's
-//! name and uid inside (and passwordless sudo), and the homes folder
-//! (`/Users` on a Mac, `/home` on Linux) at the same path as on the host.
+//! uid inside (and passwordless sudo), and the homes folder (`/Users` on a
+//! Mac, `/home` on Linux) at the same path as on the host. The user is named
+//! as on the host, unless the image already has a user with that uid and a
+//! home of its own outside the homes folder: that user is kept, as it is.
 //! `kiri machine shell` opens a login shell in it. On Windows the commands
 //! run as root in Kiri's WSL distro (crates/kiri/src/wsl.rs), so the
 //! machine's user is root there.
@@ -195,17 +197,28 @@ where
 fn create_body_for(name: &str, image: &str, user: &str, uid: u32, gid: u32, systemd: bool) -> serde_json::Value {
     let home = home(user);
     // The host user, made once; every distro has one of these tools. An
-    // image user that already has the uid (Ubuntu's `ubuntu` is 1000, the
-    // first user's uid on most Linux hosts) is renamed to the host user.
+    // image user that already has the uid keeps its name and home when that
+    // home is a folder of its own outside HOMES (a machine brought over from
+    // OrbStack: its configs point there). Otherwise it is renamed to the host
+    // user: Ubuntu's `ubuntu` is 1000, the first user's uid on most Linux
+    // hosts, and its /home/ubuntu is under the host's /home there. The
+    // sudoers line names whoever has the uid, and is written last:
+    // `create_with` waits for it.
     let init = format!(
         r#"set -e
 if ! id -u {user} >/dev/null 2>&1; then
-  getent group {gid} >/dev/null 2>&1 || groupadd -g {gid} {user} 2>/dev/null || addgroup -g {gid} {user} 2>/dev/null || true
-  g=$(getent group {gid} | cut -d: -f1)
   old=$(getent passwd {uid} | cut -d: -f1)
-  {{ [ -n "$old" ] && usermod -l {user} -d {home} "$old" 2>/dev/null; }} || useradd -o -M -u {uid} -g "${{g:-{gid}}}" -d {home} -s /bin/sh {user} 2>/dev/null || adduser -D -H -u {uid} -G "${{g:-{user}}}" -h {home} {user} 2>/dev/null || true
+  oldhome=$(getent passwd {uid} | cut -d: -f6)
+  case "$oldhome" in /|{HOMES}|{HOMES}/*) oldhome= ;; esac
+  if [ -z "$old" ] || [ -z "$oldhome" ] || [ ! -d "$oldhome" ]; then
+    getent group {gid} >/dev/null 2>&1 || groupadd -g {gid} {user} 2>/dev/null || addgroup -g {gid} {user} 2>/dev/null || true
+    g=$(getent group {gid} | cut -d: -f1)
+    {{ [ -n "$old" ] && usermod -l {user} -d {home} "$old" 2>/dev/null; }} || useradd -o -M -u {uid} -g "${{g:-{gid}}}" -d {home} -s /bin/sh {user} 2>/dev/null || adduser -D -H -u {uid} -G "${{g:-{user}}}" -h {home} {user} 2>/dev/null || true
+  fi
 fi
-mkdir -p /etc/sudoers.d && echo '{user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/kiri && chmod 440 /etc/sudoers.d/kiri
+u={user}
+id -u {user} >/dev/null 2>&1 || u=$(getent passwd {uid} | cut -d: -f1)
+mkdir -p /etc/sudoers.d && echo "${{u:-{user}}} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/kiri && chmod 440 /etc/sudoers.d/kiri
 # Slim images have no sudo: fetch it once, in the background.
 command -v sudo >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo || apk add -q sudo || dnf -y -q install sudo || pacman -Sy --noconfirm sudo || zypper -n -q in sudo) >/dev/null 2>&1 &
 {tail}"#,
@@ -263,8 +276,10 @@ where
     ok(req("POST", &format!("/containers/{}/start", container(name)), None))?;
     // The user is made by the machine's own first command: wait for it, or
     // a `machine shell` straight after was "unknown user" (seen on Fedora).
-    let wait = format!("for i in $(seq 300); do id -u {user} >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1");
-    if exec(&container(name), &["sh", "-c", &wait])?.0 != 0 {
+    // Its sudoers line is written once the user is settled, and names it:
+    // the host user, or the image's own user with the uid (create_body_for).
+    let wait = "for i in $(seq 300); do [ -s /etc/sudoers.d/kiri ] && id -u \"$(cut -d' ' -f1 /etc/sudoers.d/kiri)\" >/dev/null 2>&1 && exit 0; sleep 0.1; done; exit 1";
+    if exec(&container(name), &["sh", "-c", wait])?.0 != 0 {
         return Err(io::Error::other(format!("machine {name} is running, but the user {user} could not be added to it")));
     }
     Ok(image.full)
@@ -305,14 +320,40 @@ fn urlish(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// A login shell as the host user, in the same directory as on the host when
-/// it is under HOMES, else in the user's home. The docker CLI handles the
-/// terminal.
+/// Who `kiri machine shell` runs as, with which HOME, and where: the host
+/// user, or the image's own user with the host uid that the machine kept
+/// (create_body_for), from the passwd line `getent` gave in the machine
+/// (empty when it could not be read: then the host user, as made). It starts
+/// in the same directory as on the host when that is under HOMES, else in
+/// the user's home; the host home itself is the machine user's home when
+/// that is elsewhere.
+fn shell_user(passwd: &str, host_user: &str, cwd: Option<&std::path::Path>) -> (String, String, String) {
+    let host_home = home(host_user);
+    let f: Vec<&str> = passwd.lines().next().unwrap_or_default().trim().split(':').collect();
+    let (user, home) = match f.as_slice() {
+        [name, _, _, _, _, dir, ..] if !name.is_empty() && dir.starts_with('/') => ((*name).to_owned(), (*dir).to_owned()),
+        _ => (host_user.to_owned(), host_home.clone()),
+    };
+    let cwd = match cwd.filter(|d| d.starts_with(HOMES)) {
+        Some(d) if d != std::path::Path::new(&host_home) || home == host_home => d.display().to_string(),
+        _ => home.clone(),
+    };
+    (user, home, cwd)
+}
+
+/// A login shell as the machine's user (shell_user). The docker CLI handles
+/// the terminal.
 fn shell(name: &str, cmd: &[&str]) -> io::Result<()> {
     let docker = client::docker_cli().ok_or_else(|| io::Error::other("no docker CLI found (Kiri.app bundles one)"))?;
-    let (user, _, _) = user();
-    let home = home(&user);
-    let cwd = std::env::current_dir().ok().filter(|d| d.starts_with(HOMES)).map_or_else(|| home.clone(), |d| d.display().to_string());
+    let (host_user, uid, _) = user();
+    // One lookup in the machine; a stopped machine fails here and the docker
+    // CLI below says so, as before.
+    let passwd = client::exec(&container(name), &["sh", "-c", &format!("getent passwd {host_user} || getent passwd {uid}")])
+        .ok()
+        .filter(|(code, _)| *code == 0)
+        .map(|(_, out)| out)
+        .unwrap_or_default();
+    let (user, home, cwd) = shell_user(&passwd, &host_user, std::env::current_dir().ok().as_deref());
     let mut c = Command::new(docker);
     // The engine the other machine commands use (client::socket(), so
     // KIRI_SOCKET too), as `kiri exec` does, not a docker context: with
@@ -567,6 +608,65 @@ mod tests {
         assert!(plain["HostConfig"]["Privileged"].is_null());
         assert!(plain["HostConfig"]["Tmpfs"].is_null());
         assert!(plain["Cmd"][2].as_str().unwrap().contains("sleep 3600"));
+    }
+
+    #[test]
+    fn init_keeps_an_image_user_with_the_uid_and_a_home_outside_homes() {
+        let init = create_body_for("dev", "pmb:latest", "alice", 502, 20, false)["Cmd"][2].as_str().unwrap().to_owned();
+        // An image user with the uid is looked at before anything is made,
+        // and its home only counts when it is a folder outside HOMES.
+        let keep = init.find("oldhome=$(getent passwd 502 | cut -d: -f6)").expect(&init);
+        assert!(init.contains(&format!("case \"$oldhome\" in /|{HOMES}|{HOMES}/*) oldhome= ;; esac")), "{init}");
+        let rename = init.find("usermod -l alice -d").expect(&init);
+        let group = init.find("groupadd -g 20 alice").expect(&init);
+        assert!(keep < group && group < rename, "{init}");
+        assert!(init.contains(r#"if [ -z "$old" ] || [ -z "$oldhome" ] || [ ! -d "$oldhome" ]; then"#), "{init}");
+        // sudo for whoever has the uid, written last: create_with waits for it.
+        assert!(init.contains("id -u alice >/dev/null 2>&1 || u=$(getent passwd 502 | cut -d: -f1)"), "{init}");
+        assert!(init.contains(r#"echo "${u:-alice} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/kiri"#), "{init}");
+        assert!(init.find("/etc/sudoers.d/kiri").unwrap() > rename, "{init}");
+    }
+
+    #[test]
+    fn create_with_waits_for_the_sudoers_line_and_its_user() {
+        let mut waited = String::new();
+        create_with(
+            "devbox",
+            "ubuntu",
+            false,
+            ("alice", 1000, 1000),
+            |_, _, _| Ok(resp(200, b"{}")),
+            |_, cmd| {
+                waited = cmd.join(" ");
+                Ok((0, String::new()))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(waited.contains(r#"[ -s /etc/sudoers.d/kiri ] && id -u "$(cut -d' ' -f1 /etc/sudoers.d/kiri)""#), "{waited}");
+    }
+
+    #[test]
+    fn shell_user_runs_as_whoever_the_machine_has_with_its_home() {
+        use std::path::Path;
+        let host = format!("{HOMES}/alice");
+        let proj = format!("{HOMES}/alice/src");
+        // The host user, as made: home and cwd as before.
+        let made = format!("alice:x:502:20::{host}:/bin/bash\r\n");
+        assert_eq!(shell_user(&made, "alice", Some(Path::new(&proj))), ("alice".into(), host.clone(), proj.clone()));
+        assert_eq!(shell_user(&made, "alice", Some(Path::new(&host))), ("alice".into(), host.clone(), host.clone()));
+        assert_eq!(shell_user(&made, "alice", Some(Path::new("/opt"))), ("alice".into(), host.clone(), host.clone()));
+        // An image's own user, kept: its name and home; the host home maps to
+        // that home, other folders under HOMES stay where they are.
+        let kept = "dev:x:502:502::/home/dev:/bin/sh\r\n";
+        assert_eq!(shell_user(kept, "alice", Some(Path::new(&host))), ("dev".into(), "/home/dev".into(), "/home/dev".into()));
+        assert_eq!(shell_user(kept, "alice", Some(Path::new(&proj))), ("dev".into(), "/home/dev".into(), proj.clone()));
+        assert_eq!(shell_user(kept, "alice", None), ("dev".into(), "/home/dev".into(), "/home/dev".into()));
+        // Nothing read (a stopped machine) or nonsense: the host user, as made.
+        for bad in ["", "garbage", "x:x:1:1::relative:/bin/sh", ":x:1:1::/h:/bin/sh"] {
+            assert_eq!(shell_user(bad, "alice", None), ("alice".into(), host.clone(), host.clone()), "{bad:?}");
+        }
+        assert_eq!(shell_user("root:x:0:0:root:/root:/bin/sh", "root", None), ("root".into(), "/root".into(), "/root".into()));
     }
 
     #[test]

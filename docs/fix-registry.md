@@ -13,6 +13,12 @@ A log of every merged bug fix in Kiri, newest first, together with any later bug
 
 ## Fixes
 
+### #1135 Machines: keep an image user that already has the host uid (unreleased)
+- Fixes: #1214 (`kiri machine create --image` renamed an image user with the host uid to the host user and moved its home into the homes folder, so a machine brought over from OrbStack lost its user and home; on Alpine it failed with "the user ... could not be added")
+- Caused: none known
+- Caused by: -
+- Check: `machine-existing-user`, `crates/kiri/src/machine.rs::shell_user_runs_as_whoever_the_machine_has_with_its_home`
+
 ### #1348 follow-up: log unexpected `open_tree`/`move_mount` fallback errnos (unreleased)
 - Fixes: #1348 follow-up (no issue; `clone_mount_tree` and `attach_mount_tree` discarded kernel `errno` when falling back to legacy path-based `mount(2)`, which could hide unexpected `open_tree`/`move_mount` failures on Linux hosts or LSMs. Preserves `errno` via `Result<_, i32>` and logs unexpected fallback errnos to `kiri-init` stderr while keeping expected fallbacks like `ENOSYS`/`EPERM`/`EOPNOTSUPP`/`ENOTDIR` silent)
 - Caused: none known

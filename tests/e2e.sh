@@ -3219,7 +3219,7 @@ code udp-port-free-after 0 bash -c "python3 -c 'import socket; s=socket.socket(s
 
 section "Linux machines"
 # The `kiri` CLI is $KIRI, found at the top ($KQ: as one shell word).
-MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
+MACHINE_TESTS="machine-create machine-list machine-user machine-mac-files machine-cwd machine-hostname machine-sudo machine-stop machine-prune-keeps machine-stop-again machine-start machine-start-again machine-delete machine-existing-user machine-loop-partitions loop-partscan-keeps-perms machine-bad-name"
 # The binary as one shell word, for commands passed to bash -c (app paths have spaces).
 KQ=$(printf %q "$KIRI")
 if [ -x "$KIRI" ]; then
@@ -3248,6 +3248,19 @@ code machine-stop-again 0 "$KIRI" machine stop e2e-m
 t machine-start "Up" bash -c "$KQ machine start e2e-m && $KQ machine list"
 code machine-start-again 0 "$KIRI" machine start e2e-m
 t machine-delete "deleted" "$KIRI" machine delete e2e-m
+# An image user that already has the host uid and a home of its own outside
+# the homes folder keeps its name and home, as a machine brought over from
+# OrbStack needs; the host home maps to that home, and sudo is that user's
+# (#1214). As root (Windows, or a root run) a machine's user is root.
+if [ "$(id -u)" = 0 ]; then skip machine-existing-user "run as root: a machine's user is root"; else
+t machine-existing-user "dev /srv/dev /srv/dev sudo=dev" bash -c "
+  $D rm -f e2e-mu-seed >/dev/null 2>&1
+  $D run --name e2e-mu-seed $MACHINE_IMG adduser -D -u $(id -u) -h /srv/dev dev >/dev/null 2>&1 &&
+    $D commit e2e-mu-seed kiri-test/machine-user:1 >/dev/null &&
+    $KQ machine create e2e-mu --image kiri-test/machine-user:1 >/dev/null &&
+    cd && echo \$($KQ machine shell e2e-mu -- sh -c 'echo \$(whoami) \$HOME \$(pwd)' < /dev/null) sudo=\$($D exec machine-e2e-mu cut -d' ' -f1 /etc/sudoers.d/kiri)
+  $KQ machine rm e2e-mu >/dev/null 2>&1; $D rm -f e2e-mu-seed >/dev/null 2>&1; $D rmi kiri-test/machine-user:1 >/dev/null 2>&1"
+fi
 $D rmi "$MACHINE_IMG" >/dev/null 2>&1
 # Privileged machines keep /dev/loopNpM partition nodes synced with the kernel
 # across losetup -P and losetup -d (#977), while regular privileged containers

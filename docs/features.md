@@ -174,7 +174,9 @@ Apple silicon and Intel Macs (macOS 14+), Windows 10 and 11 (x86-64 and Arm, thr
   container, ready in ~20 s, as the `kiri` kubectl context
 - **Linux machines**: `kiri machine create dev --distro ubuntu` and
   `kiri machine shell dev` — your user, sudo, and `/Users` at the same path;
-  `docker container prune` and `docker system prune` leave a stopped machine
+  with `--image`, an image user that already has your uid and a home of its
+  own outside `/Users` keeps its name and home (a machine brought over from
+  OrbStack); `docker container prune` and `docker system prune` leave a stopped machine
   alone (`kiri machine delete` removes it)
 - **The app**: `cargo xtask app` builds `Kiri.app` with the `docker` CLI,
   Compose and buildx inside; opening it runs `kiri setup` (docker context,
