@@ -5123,8 +5123,18 @@ impl Engine {
     /// index lock so a concurrent tag replacement or removal cannot delete
     /// them before the caller reads the config or sends layers.
     pub fn image_pinned(&self, name: &str) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
+        self.pinned(|images| image_named(images.to_vec(), name))
+    }
+
+    /// [`Engine::image_pinned`] for image inspect, which also takes an
+    /// unambiguous ID prefix of any length ([`image_inspected`]).
+    pub fn inspect_image_pinned(&self, name: &str) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
+        self.pinned(|images| image_inspected(images, name))
+    }
+
+    fn pinned(&self, find: impl FnOnce(&[Image]) -> Option<Image>) -> io::Result<Option<(Image, Vec<kiri_image::store::Pin>)>> {
         self.store.with_images(|images| {
-            let image = image_named(images.to_vec(), name)?;
+            let image = find(images)?;
             let pins = self.store.hold_image(&image);
             Some((image, pins))
         })
@@ -9314,9 +9324,16 @@ fn seed_durable_unpacked_map(
     }
 }
 
-/// The image `name` means: a name, an ID, or `name@digest` and
-/// `name:tag@digest` by the platform manifest's digest or the index's it was
-/// pulled by.
+/// Whether `i` is the image `name` names exactly: a name, an ID, or
+/// `name@digest` and `name:tag@digest` by the platform manifest's digest or
+/// the index's it was pulled by.
+fn image_is(i: &Image, name: &str, short: &str, reference: Option<&kiri_image::Reference>) -> bool {
+    i.name == short || i.name == name || reference.is_some_and(|r| i.matches(r)) || i.config_digest == name
+}
+
+/// The image `name` means: an exact name, reference or ID, or an ID prefix
+/// of 12 or more hex digits, whichever image comes first. Push, removal,
+/// tag, save and create resolve through this.
 fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     // Digest-addressed lookups must never match a spoofed `i.name` tag:
     // - `sha256:<hex>` resolves strictly by image config/manifest/index digest.
@@ -9334,26 +9351,41 @@ fn image_named(images: Vec<Image>, name: &str) -> Option<Image> {
     }
     let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
     images.into_iter().find(|i| {
-        i.name == short
-            || i.name == name
-            || reference.as_ref().is_some_and(|r| i.matches(r))
-            || i.config_digest == name
+        image_is(i, name, &short, reference.as_ref())
             || i.config_digest.strip_prefix("sha256:").is_some_and(|h| name.len() >= 12 && h.starts_with(name))
     })
 }
 
-/// The image each `ancestor` filter value names, as Docker resolves it: a
-/// name (`alpine` is `alpine:latest`, not every tag of it), a reference, or
-/// an ID or ID prefix of any length, with or without `sha256:`. A value that
-/// names no image adds nothing, so it matches no container, as in Docker
-/// (#442).
+/// The image `name` means to image inspect and the `ancestor` filter, as
+/// Docker resolves it: a full ID (64 hex digits, with or without
+/// `sha256:`) first, then a name or reference, then an ID prefix of any
+/// length, with or without `sha256:`. A prefix that more than one ID
+/// shares names no image; tags of one ID are one image (#442).
+fn image_inspected(images: &[Image], name: &str) -> Option<Image> {
+    let reference = kiri_image::Reference::parse(name).ok();
+    let short = reference.as_ref().map(|r| r.short()).unwrap_or_else(|| name.to_owned());
+    let hex = name.strip_prefix("sha256:").unwrap_or(name);
+    let is_hex = !hex.is_empty() && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let id = |i: &&Image| is_hex && i.config_digest.strip_prefix("sha256:").is_some_and(|h| h.starts_with(hex));
+    let full = images.iter().find(id).filter(|_| hex.len() == 64);
+    if let Some(i) = full.or_else(|| images.iter().find(|i| image_is(i, name, &short, reference.as_ref()))) {
+        return Some(i.clone());
+    }
+    let mut hits = images.iter().filter(id);
+    let first = hits.next()?;
+    if hits.any(|i| i.config_digest != first.config_digest) {
+        return None;
+    }
+    Some(first.clone())
+}
+
+/// The image each `ancestor` filter value names, resolved as
+/// [`image_inspected`] does: a name (`alpine` is `alpine:latest`, not
+/// every tag of it), a reference, or an ID or unambiguous ID prefix. A
+/// value that names no image adds nothing, so it matches no container, as
+/// in Docker (#442).
 fn ancestor_ids(images: &[Image], values: &[String]) -> Vec<String> {
-    let by_id = |v: &str| {
-        let hex = v.strip_prefix("sha256:").unwrap_or(v);
-        let is_id = !hex.is_empty() && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        images.iter().find(|i| is_id && i.config_digest.strip_prefix("sha256:").is_some_and(|h| h.starts_with(hex))).cloned()
-    };
-    values.iter().filter_map(|v| image_named(images.to_vec(), v).or_else(|| by_id(v))).map(|i| i.config_digest).collect()
+    values.iter().filter_map(|v| image_inspected(images, v)).map(|i| i.config_digest).collect()
 }
 
 #[cfg(test)]
@@ -9466,6 +9498,62 @@ mod image_lookup_tests {
         }
         // Values OR together.
         assert_eq!(super::ancestor_ids(&images, &["web:1".into(), "alpine:3.21".into()]).len(), 2);
+    }
+
+    #[test]
+    fn an_id_prefix_of_any_length_names_one_image_and_a_name_wins() {
+        // Image inspect and `ancestor` resolve a full ID first, then a name,
+        // then an ID prefix of any length, with or without `sha256:`; a
+        // prefix two IDs share names none. Every other lookup keeps the
+        // 12-digit, first-match rule.
+        let id = |hex: &str| format!("sha256:{hex}{}", "0".repeat(64 - hex.len()));
+        let with_id = |name: &str, hex: &str| Image { config_digest: id(hex), ..image(name, None) };
+        let full = "f".repeat(64);
+        // Images whose ID matches come before the tag that must win.
+        let images = [
+            with_id("other:latest", "beef01"),
+            with_id("dozen:latest", "abcdef012345"),
+            with_id("app:latest", "1234abcd5678"),
+            with_id("app:v1", "1234abcd5678"),
+            with_id("one:latest", "77aa11"),
+            with_id("two:latest", "77aa22"),
+            with_id("beef:latest", "99"),
+            with_id("abcdef012345:latest", "55"),
+            with_id(&format!("{full}:latest"), "66"),
+            with_id("ffff:latest", &full),
+        ];
+        let inspected = |v: &str| super::image_inspected(&images, v).map(|i| i.config_digest);
+        let legacy = |v: &str| super::image_named(images.to_vec(), v).map(|i| i.config_digest);
+        let app = Some(id("1234abcd5678"));
+        for v in ["1234abcd", "sha256:1234abcd", "1234abcd5678", "sha256:1234abcd5678", "12", &id("1234abcd5678"), "app", "app:v1"] {
+            assert_eq!(inspected(v), app, "{v}");
+        }
+        assert_eq!(inspected("77aa1"), Some(id("77aa11")));
+        for v in ["77aa", "sha256:77aa", "7", "nosuchimage", "0123", "sha256:", "", "1234ABCD"] {
+            assert_eq!(inspected(v), None, "{v}");
+        }
+        // A tag wins over the ID prefix it also spells, at 12 digits too.
+        assert_eq!(inspected("beef"), Some(id("99")));
+        assert_eq!(inspected("sha256:beef"), Some(id("beef01")));
+        assert_eq!(inspected("abcdef012345"), Some(id("55")));
+        // A full ID wins over a name that spells it.
+        assert_eq!(inspected(&full), Some(id(&full)));
+        assert_eq!(inspected(&format!("sha256:{full}")), Some(id(&full)));
+        let ids = |v: &str| super::ancestor_ids(&images, &[v.to_owned()]);
+        assert!(ids("77aa").is_empty());
+        assert_eq!(ids("beef"), vec![id("99")]);
+        assert_eq!(ids("1234"), vec![id("1234abcd5678")]);
+        assert_eq!(ids("sha256:1234abcd"), vec![id("1234abcd5678")]);
+
+        // Removal, push, tag, save and create keep the old resolver.
+        for v in ["1234abcd", "sha256:1234abcd", "12", "sha256:1234abcd5678", "77aa1"] {
+            assert_eq!(legacy(v), None, "{v}");
+        }
+        assert_eq!(legacy("app:v1"), app);
+        assert_eq!(legacy("beef"), Some(id("99")));
+        assert_eq!(legacy("1234abcd5678"), app);
+        // First match wins there, as before: the ID comes before the tag.
+        assert_eq!(legacy("abcdef012345"), Some(id("abcdef012345")));
     }
 }
 

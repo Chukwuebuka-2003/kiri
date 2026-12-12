@@ -154,6 +154,7 @@ image-ls-until	#623	the image list's until filter did not work
 system-prune-label	#623	a system prune with a label filter failed on the build cache after pruning containers
 image-prune-label-keeps	#623	an image prune with a label filter deleted untagged images without the label
 image-prune-all-label-keeps	#623	an image prune -a with a label filter deleted unused images without the label
+crates/kiri/src/daemon/engine.rs::an_id_prefix_of_any_length_names_one_image_and_a_name_wins	#1171	image inspect and the ancestor filter refused an ID prefix shorter than 12 hex digits ("No such image" for 8 hex or sha256: plus 12 hex) and took the first image when two IDs shared a prefix
 network-prune-until	#623	a network prune did not read until as Docker does
 volume-prune-keeps-opts	#623	a volume prune deleted volumes made with driver options
 build-prune-until-date	#623	a build-cache prune did not take until as a date
