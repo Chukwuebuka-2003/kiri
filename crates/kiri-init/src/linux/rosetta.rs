@@ -48,11 +48,12 @@ pub fn set_registered() {
 }
 
 /// The line written to `/proc/sys/fs/binfmt_misc/register`. `F` opens the
-/// interpreter now, so it works inside every container's mounts.
+/// interpreter now, so it works inside every container's mounts. `P` keeps
+/// the original argv[0], including the leading dash for a login shell.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub fn binfmt_line(interpreter: &str) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("\\x{x:02x}")).collect::<String>();
-    format!(":rosetta:M::{}:{}:{interpreter}:CF", hex(&MAGIC), hex(&MASK))
+    format!(":rosetta:M::{}:{}:{interpreter}:PCF", hex(&MAGIC), hex(&MASK))
 }
 
 /// Whether the kernel hands a file starting with `head` to Rosetta: as
@@ -177,19 +178,19 @@ mod tests {
         out
     }
 
-    /// The entry registered before this module, read as the kernel reads it.
+    /// Apple's ELF match with argv[0] preservation for login shells.
     #[test]
     fn the_binfmt_line_is_apples_entry() {
-        let old = concat!(
+        let expected = concat!(
             ":rosetta:M::",
             r"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00",
             ":",
             r"\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff",
-            ":/run/rosetta/rosetta:CF",
+            ":/run/rosetta/rosetta:PCF",
         );
         let fields = |l: &str| -> Vec<Vec<u8>> { l.split(':').map(unescape).collect() };
         let line = binfmt_line("/run/rosetta/rosetta");
-        assert_eq!(fields(&line), fields(old));
+        assert_eq!(fields(&line), fields(expected));
         assert_eq!(fields(&line)[4], MAGIC);
         assert_eq!(fields(&line)[5], MASK);
     }
